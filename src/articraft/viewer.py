@@ -121,12 +121,12 @@ def _read_version(path: Path) -> dict[str, object]:
             if isinstance(endpoint, str) and endpoint != "WORLD":
                 roots.add(endpoint)
     _orient_joints(articulations, roots)
-    # A loop or a coupling makes tree posing wrong rather than merely incomplete,
-    # so those models are posed by asking the SDK. Everything else stays on the
-    # tree walk, which needs no round trip per frame.
-    solves_on_server = any(
-        joint["closes_loop"] or joint.get("follows") for joint in articulations
-    ) and (kinematics_from_usdz(path) is not None)
+    # A loop makes tree posing wrong rather than merely incomplete, so those
+    # models are posed by asking the SDK. Everything else stays on the tree
+    # walk, which needs no round trip per frame.
+    solves_on_server = any(joint["closes_loop"] for joint in articulations) and (
+        kinematics_from_usdz(path) is not None
+    )
     can_pose = solves_on_server or all(
         not joint["closes_loop"] and bool(joint["previewable"]) for joint in articulations
     )
@@ -162,7 +162,7 @@ def _read_joint(joint: Usd.Prim) -> dict[str, object]:
     # Only a single axis moves in the viewer; a d6 joint previews as fixed.
     dof = dofs[0] if joint_type in ("revolute", "prismatic") and dofs else None
     limits = dof["limits"] if dof else None
-    follows = next((entry["follows"]["dof"] for entry in dofs if entry.get("follows")), None)
+    follows = dof.get("follows") if dof else None
     return {
         "name": _attribute(joint, "name", joint.GetName()),
         "type": joint_type if dof else "fixed",
@@ -182,7 +182,8 @@ def _read_joint(joint: Usd.Prim) -> dict[str, object]:
         # the viewer must not reparent or pose along it.
         "closes_loop": bool(_usd_attribute(joint, "physics:excludeFromArticulation", False)),
         # A coupled joint moves only with the joint it follows, so it gets no slider.
-        "follows": follows,
+        "follows": follows
+        and {"joint": follows["dof"].rsplit(".", 1)[0], "ratio": follows["ratio"]},
         "previewable": joint_type == "fixed" or dof is not None,
     }
 

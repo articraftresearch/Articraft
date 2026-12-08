@@ -379,9 +379,10 @@ def test_a_coupled_joint_follows_its_driver_in_the_viewer(tmp_path) -> None:
     finally:
         server.shutdown()
 
-    assert cast(Any, version["model"])["solver"] == "server"
-    assert joints["slide"]["follows"] == "turn.rotZ"
+    # The browser's tree walk reads the ratio, and the pose endpoint asks the SDK.
+    assert joints["slide"]["follows"] == {"joint": "turn", "ratio": 0.02}
     assert joints["turn"]["follows"] is None
+    assert "follows.ratio*jointValue(driver" in (package_dir / "viewer.html").read_text()
     assert status == 200
     assert solved["dofs"] == pytest.approx({"turn.rotZ": 2.0, "slide.transX": 0.04})
     assert solved["bodies"]["rack"][3] == pytest.approx(0.04)
