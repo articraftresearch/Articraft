@@ -393,7 +393,7 @@ class TestContext:
                     f"pose one of the joint names or DOF ids {known!r}"
                 )
             joint, dof = entry
-            self._reject_unposable(joint.name)
+            self._reject_unposable(joint.name, dof_id)
             position = _finite(value, "joint position")
             if dof.limits is not None and not dof.limits[0] <= position <= dof.limits[1]:
                 raise ValidationError(f"joint position {dof_id!r} is outside limits {dof.limits!r}")
@@ -420,11 +420,11 @@ class TestContext:
         finally:
             self._state = previous
 
-    def _reject_unposable(self, name: str) -> None:
-        """A loop-closing joint has no value of its own to pose.
+    def _reject_unposable(self, name: str, dof_id: str | None = None) -> None:
+        """A loop-closing joint or a coupled DOF has no value of its own to pose.
 
         Accepting one silently would sweep N identical poses and pass every
-        check vacuously, so it is an error: pose the tree joints instead.
+        check vacuously, so it is an error: pose the joints that move it instead.
         """
 
         resolved = self.model.resolve()
@@ -433,6 +433,12 @@ class TestContext:
             raise ValidationError(
                 f"joint {name!r} closes a loop and cannot be posed; pose "
                 "the tree joints that move its parts instead"
+            )
+        driver = dof_id and resolved.driver_of(dof_id)
+        if driver != dof_id:
+            raise ValidationError(
+                f"{dof_id!r} follows {driver!r} through a coupling and cannot be posed; "
+                f"pose {driver!r} instead"
             )
 
     def part_world_position(self, part: RigidBodyRef) -> Vec3:
@@ -491,6 +497,12 @@ class TestContext:
         if resolved.joints:
             lines.append("joints (axes in world coordinates):")
             lines += [f"  {_joint_summary(item, transforms)}" for item in resolved.joints]
+        if resolved.couplings:
+            lines.append("couplings (a follower moves only with its driver):")
+            lines += [
+                f"  {coupling.follower} = {coupling.ratio:g} * {coupling.driver}"
+                for coupling in resolved.couplings
+            ]
         return "\n".join(lines)
 
     def expect_coincident(
@@ -606,6 +618,7 @@ class TestContext:
         self._reject_unposable(joint.name)
         if len(joint.dofs) != 1:
             raise ValidationError("sample_joint requires a joint with exactly one DOF")
+        self._reject_unposable(joint.name, joint.dof_id(joint.dofs[0]))
         return self._sample_dof_values(
             joint,
             joint.dofs[0],
@@ -624,8 +637,8 @@ class TestContext:
     ) -> tuple[PoseSample, ...]:
         """Sample one explicit degree of freedom on a joint."""
         joint = self.model.get_joint(articulation)
-        self._reject_unposable(joint.name)
         selected = joint.get_dof(dof)
+        self._reject_unposable(joint.name, joint.dof_id(selected))
         return self._sample_dof_values(
             joint,
             selected,
@@ -1388,11 +1401,8 @@ class TestContext:
         # tree joints around the ring are swept, so skipping it here loses no
         # coverage a posable sweep could give. (Carried across from #116, where
         # driven joints were skipped for the same reason.)
-        closers = {
-            item.joint.name
-            for item in self.model.resolve().joints
-            if item.exclude_from_articulation
-        }
+        resolved = self.model.resolve()
+        closers = {item.joint.name for item in resolved.joints if item.exclude_from_articulation}
         for articulation in self.model.joints:
             if articulation.body0 is WORLD or articulation.body1 is WORLD:
                 continue
@@ -1408,8 +1418,10 @@ class TestContext:
             child = _part_name(cast(RigidBody, articulation.body1).name, field_name="child")
             # Pose by the swept DOF's qualified id: a bare joint name only
             # resolves for single-DOF joints, and this joint may carry six.
-            dof_id = articulation.dof_id(swept)
-            values = _articulation_sweep_values(articulation, samples, swept)
+            # A coupled DOF moves only with its driver, so the driver is swept.
+            dof_id = resolved.driver_of(articulation.dof_id(swept))
+            driver = self.model.get_joint(dof_id.rsplit(".", 1)[0])
+            values = _articulation_sweep_values(driver, samples, driver.get_dof(dof_id))
             gaps: list[tuple[float, float]] = []
             for value in values:
                 try:
@@ -1475,6 +1487,18 @@ class TestContext:
                 )
         if warnings:
             self.warn("Scale warning:\n" + "\n".join(warnings[:10]))
+        # Limits are radians, so a hinge that swings past a full turn was most
+        # likely written in degrees: (0, 110) is seventeen turns, not a lid.
+        for joint in self.model.joints:
+            for dof in joint.dofs:
+                if dof.limits is None or not cast(JointAxis, dof.axis).is_rotational:
+                    continue
+                if max(abs(limit) for limit in dof.limits) > 2.0 * math.pi:
+                    self.warn(
+                        f"Rotation limits on {joint.dof_id(dof)!r} are "
+                        f"({dof.limits[0]:g}, {dof.limits[1]:g}) rad, more than one full turn. "
+                        "Limits are radians: use math.radians(...) if these are degrees."
+                    )
         return self._record(check_name, True)
 
     def fail_if_parts_overlap_in_current_pose(

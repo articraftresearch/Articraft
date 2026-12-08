@@ -78,6 +78,8 @@ loop.
 
 Author every joint in a closed loop. Omit one closing joint from the articulation tree.
 
+Use `model.couple(follower, driver, ratio=...)` when one joint drives another, such as gears or a rack.
+
 ## Read the applicable reference
 
 Read only the reference that applies to your next task:

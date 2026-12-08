@@ -353,3 +353,35 @@ def test_a_tree_model_still_poses_in_the_browser(tmp_path) -> None:
 
     assert model["can_pose"] is True
     assert model["solver"] == "tree"
+
+
+def test_a_coupled_joint_follows_its_driver_in_the_viewer(tmp_path) -> None:
+    model = RigidBodyAssembly("press")
+    base = model.rigid_body("base")
+    base.add(Box(0.2, 0.1, 0.02), name="plate")
+    pinion = model.rigid_body("pinion")
+    pinion.add(Box(0.02, 0.02, 0.02), name="gear")
+    rack = model.rigid_body("rack")
+    rack.add(Box(0.1, 0.01, 0.01), name="bar")
+    turn = model.joint("turn", base.at(), pinion.at(), dofs=JointDOF("rotZ", limits=(-3, 3)))
+    slide = model.joint("slide", base.at(), rack.at(), dofs=JointDOF("transX", limits=(-0.1, 0.1)))
+    model.couple(slide, turn, ratio=0.02)
+    run_dir = tmp_path / "coupled-run"
+    export_assembly(model, run_dir / "result")
+
+    run = load_viewer_run(run_dir)
+    version = run.versions[0]
+    joints = {joint["name"]: joint for joint in cast(Any, version["model"])["articulations"]}
+    server = _serve(run)
+    try:
+        # The follower's own slider value is ignored: only the driver places it.
+        status, solved = _post(server, f"/api/pose/{version['id']}", {"turn": 2.0, "slide": 0.09})
+    finally:
+        server.shutdown()
+
+    assert cast(Any, version["model"])["solver"] == "server"
+    assert joints["slide"]["follows"] == "turn.rotZ"
+    assert joints["turn"]["follows"] is None
+    assert status == 200
+    assert solved["dofs"] == pytest.approx({"turn.rotZ": 2.0, "slide.transX": 0.04})
+    assert solved["bodies"]["rack"][3] == pytest.approx(0.04)

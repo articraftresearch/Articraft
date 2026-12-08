@@ -300,6 +300,59 @@ def test_describe_names_hinge_axes_and_loop_closures() -> None:
     assert lines[-1] == ("  stay: wall -> flap at (0, 0, 0), turns about +x freely (closes a loop)")
 
 
+def test_a_coupled_joint_is_posed_and_swept_through_its_driver() -> None:
+    model = RigidBodyAssembly("vise")
+    bed = model.rigid_body("bed")
+    bed.add(Box(0.3, 0.1, 0.02), name="plate")
+    screw = model.rigid_body("screw")
+    screw.add(Pos(Z=0.03) * Box(0.3, 0.01, 0.01), name="rod")
+    jaw = model.rigid_body("jaw")
+    jaw.add(Pos(Z=0.035) * Box(0.02, 0.1, 0.05), name="block")
+    turn = model.joint("turn", bed.at(), screw.at(), dofs=JointDOF("rotX", limits=(0.0, 6.0)))
+    travel = model.joint("travel", bed.at(), jaw.at(), dofs=JointDOF("transX", limits=(0.0, 0.1)))
+    model.couple(travel, turn, ratio=0.01)
+    ctx = TestContext(model)
+
+    with ctx.pose(turn=5.0):
+        assert ctx.part_world_position(jaw)[0] == pytest.approx(0.05)
+    for pose_the_follower in (
+        lambda: ctx.pose(travel=0.01).__enter__(),
+        lambda: ctx.sample_joint(travel),
+        lambda: ctx.sample_dof(travel, "transX"),
+    ):
+        with pytest.raises(ValidationError, match=r"cannot be posed; pose 'turn\.rotX' instead"):
+            pose_the_follower()
+    assert ctx.describe().splitlines()[-2:] == [
+        "couplings (a follower moves only with its driver):",
+        "  travel.transX = 0.01 * turn.rotX",
+    ]
+    # The compiler's motion sweep reaches the follower by sweeping the driver.
+    assert ctx.fail_if_articulation_separates_child()
+
+
+def test_rotation_limits_past_a_full_turn_warn_that_limits_are_radians() -> None:
+    model = RigidBodyAssembly("box")
+    base = model.rigid_body("base")
+    add_box(base, "shell")
+    limits = {
+        "hinge": JointDOF("rotY", limits=(0.0, 110.0)),
+        "slide": JointDOF("transX", limits=(0.0, 110.0)),
+        "knob": JointDOF("rotZ", limits=(-3.2, 3.2)),
+    }
+    for name, dof in limits.items():
+        part = model.rigid_body(f"{name}_part")
+        add_box(part, "panel")
+        model.joint(name, base.at(), part.at(), dofs=dof)
+    ctx = TestContext(model)
+
+    assert ctx.warn_if_absurd_dimensions()
+
+    assert ctx.report().warnings == (
+        "Rotation limits on 'hinge.rotY' are (0, 110) rad, more than one full turn. "
+        "Limits are radians: use math.radians(...) if these are degrees.",
+    )
+
+
 def test_pose_rejects_an_unknown_joint_position() -> None:
     model = RigidBodyAssembly("pose")
     base = model.rigid_body("base")

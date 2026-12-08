@@ -581,6 +581,9 @@ largest world bounds span of every named shape. It warns when a shape is larger 
 `max_dimension` meters. It also warns when a shape is more than
 `outlier_ratio` times the median positive shape span.
 
+It also warns when a rotation limit is larger than one full turn. Such a limit is usually a
+value in degrees. Use `math.radians(...)` to convert it.
+
 This check is always nonblocking.
 
 ### Meaningful overlap

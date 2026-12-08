@@ -732,21 +732,29 @@ def _write_graph_joints(
                 "frame0:rpy": Gf.Vec3d(*joint.frame0.rpy),
                 "frame1:xyz": Gf.Vec3d(*joint.frame1.xyz),
                 "frame1:rpy": Gf.Vec3d(*joint.frame1.rpy),
-                "dofs": json.dumps(
-                    [
-                        {
-                            "axis": cast(JointAxis, dof.axis).value,
-                            "limits": dof.limits,
-                        }
-                        for dof in joint.dofs
-                    ],
-                    separators=(",", ":"),
-                ),
+                "dofs": json.dumps(_dof_entries(joint, resolved), separators=(",", ":")),
                 "articulation": item.articulation or "",
                 "excludeFromArticulation": item.exclude_from_articulation,
             },
         )
     return paths
+
+
+def _dof_entries(joint: Joint, resolved: ResolvedRigidBodyAssembly) -> list[dict[str, object]]:
+    """Each DOF of a joint as plain data. A coupled DOF also names what it follows."""
+
+    followers = {coupling.follower: coupling for coupling in resolved.couplings}
+    entries: list[dict[str, object]] = []
+    for dof in joint.dofs:
+        entry: dict[str, object] = {
+            "axis": cast(JointAxis, dof.axis).value,
+            "limits": None if dof.limits is None else list(dof.limits),
+        }
+        coupling = followers.get(joint.dof_id(dof))
+        if coupling is not None:
+            entry["follows"] = {"dof": coupling.driver, "ratio": coupling.ratio}
+        entries.append(entry)
+    return entries
 
 
 def _graph_joint_schema(stage: Usd.Stage, path: str, joint: Joint):
@@ -946,13 +954,7 @@ def _assembly_to_payload(
                     "xyz": item.joint.frame1.xyz,
                     "rpy": item.joint.frame1.rpy,
                 },
-                "dofs": [
-                    {
-                        "axis": cast(JointAxis, dof.axis).value,
-                        "limits": None if dof.limits is None else list(dof.limits),
-                    }
-                    for dof in item.joint.dofs
-                ],
+                "dofs": _dof_entries(item.joint, resolved),
                 "articulation": item.articulation,
                 "exclude_from_articulation": item.exclude_from_articulation,
             }

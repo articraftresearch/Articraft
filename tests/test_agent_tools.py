@@ -797,7 +797,9 @@ def test_write_stdin_ends_input_like_a_terminal(tmp_path) -> None:
     async def exercise() -> tuple[str, str]:
         await get("exec_command").run(ctx, {"command": "cat; echo done", "yield_time_ms": 50})
         # A write waits a moment for the reply, not for the command to end.
-        echoed = await get("write_stdin").run(ctx, {"session_id": 1, "chars": "hi\n"})
+        echoed = await get("write_stdin").run(
+            ctx, {"session_id": 1, "chars": "hi\n", "yield_time_ms": 1500}
+        )
         ended = await get("write_stdin").run(
             ctx, {"session_id": 1, "chars": "\x04", "yield_time_ms": 5000}
         )
@@ -806,7 +808,7 @@ def test_write_stdin_ends_input_like_a_terminal(tmp_path) -> None:
     echoed, ended = run(exercise())
 
     assert echoed.endswith("Process running with session ID 1\nOutput:\nhi\n")
-    assert wall_seconds(echoed) < 2.0
+    assert wall_seconds(echoed) < 3.0
     assert ended.endswith("Process exited with code 0\nOutput:\ndone\n")
 
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TypeAlias, cast
@@ -195,6 +195,23 @@ class Articulation:
         return f"Articulation({self.name!r}, root={self.root.name}, joints={joints!r})"
 
 
+@dataclass(frozen=True, slots=True)
+class Coupling:
+    """One degree of freedom that follows another: ``follower = ratio * driver``.
+
+    Both ends are DOF ids such as ``"crank.rotZ"``. The ratio carries the units of
+    the two axes: radians per radian for meshed gears, meters per radian for a rack
+    or a screw, meters per meter for a telescoping stage.
+    """
+
+    follower: str
+    driver: str
+    ratio: float = 1.0
+
+    def __repr__(self) -> str:
+        return f"Coupling({self.follower} = {self.ratio:g} * {self.driver})"
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class PhysicsState:
     """Authoritative world transforms for every rigid body in an assembly."""
@@ -278,6 +295,7 @@ class ResolvedRigidBodyAssembly:
     reference_state: PhysicsState
     has_closed_loops: bool
     scene: PhysicsScene
+    couplings: tuple[Coupling, ...] = ()
 
     def get_rigid_body(self, body: RigidBodyRef) -> RigidBody:
         name = _body_name(body, field_name="rigid body")
@@ -285,6 +303,13 @@ class ResolvedRigidBodyAssembly:
             if candidate.name == name:
                 return candidate
         raise ValidationError(_unknown("rigid body", name, self.rigid_bodies))
+
+    def driver_of(self, dof_id: str) -> str:
+        """The DOF to pose in order to move ``dof_id``: itself unless a coupling drives it."""
+        drivers = {coupling.follower: coupling.driver for coupling in self.couplings}
+        while dof_id in drivers:
+            dof_id = drivers[dof_id]
+        return dof_id
 
     def get_joint(self, joint: JointRef) -> ResolvedJoint:
         name = joint.name if isinstance(joint, Joint) else _as_name(joint, field_name="joint")
@@ -397,6 +422,13 @@ class ResolvedRigidBodyAssembly:
         unknown = sorted(set(positions) - valid)
         if unknown:
             raise ValidationError(f"unknown joint positions: {unknown!r}")
+        followers = {coupling.follower: coupling for coupling in self.couplings}
+        for dof_id in sorted(set(positions) & set(followers)):
+            raise ValidationError(
+                f"joint position {dof_id!r} follows {followers[dof_id].driver!r} through a "
+                f"coupling and cannot be supplied; pose {self.driver_of(dof_id)!r} instead"
+            )
+        positions = _apply_couplings(positions, followers)
         for resolved_joint in self.joints:
             for dof in resolved_joint.joint.dofs:
                 value = positions.get(resolved_joint.joint.dof_id(dof), 0.0)
@@ -426,7 +458,8 @@ class ResolvedRigidBodyAssembly:
                 tree,
                 closures,
                 self.articulations,
-                positions,
+                {name: value for name, value in positions.items() if name not in followers},
+                followers,
             )
         try:
             transforms = _propagate_transforms(
@@ -452,6 +485,7 @@ class RigidBodyAssembly:
     rigid_bodies: list[RigidBody] = field(default_factory=list, init=False)
     joints: list[Joint] = field(default_factory=list, init=False)
     articulations: list[Articulation] = field(default_factory=list, init=False)
+    couplings: list[Coupling] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         self.name = _as_identifier(self.name, field_name="assembly name")
@@ -506,6 +540,48 @@ class RigidBodyAssembly:
             raise ValidationError(f"duplicate joint name: {joint.name!r}")
         self.joints.append(joint)
         return joint
+
+    def couple(self, follower: JointRef, driver: JointRef, *, ratio: float = 1.0) -> Coupling:
+        """Make one DOF follow another: ``follower = ratio * driver``.
+
+        Name each end by joint, or by DOF id such as ``"stage.transZ"`` when the joint
+        has more than one DOF. One relation covers meshed gears, a rack and pinion, a
+        lead screw, linked lids, and telescoping stages.
+        """
+        coupling = Coupling(
+            follower=self._dof_id(follower, field_name="follower"),
+            driver=self._dof_id(driver, field_name="driver"),
+            ratio=_finite(ratio, field_name="coupling ratio"),
+        )
+        drivers = {existing.follower: existing.driver for existing in self.couplings}
+        if coupling.follower in drivers:
+            raise ValidationError(
+                f"{coupling.follower!r} already follows {drivers[coupling.follower]!r}; "
+                "a DOF can follow only one driver"
+            )
+        upstream = coupling.driver
+        while upstream in drivers and upstream != coupling.follower:
+            upstream = drivers[upstream]
+        if upstream == coupling.follower:
+            raise ValidationError(
+                f"coupling {coupling.follower!r} to {coupling.driver!r} would make it follow itself"
+            )
+        self.couplings.append(coupling)
+        return coupling
+
+    def _dof_id(self, ref: JointRef, *, field_name: str) -> str:
+        """Resolve a joint, a joint name, or a qualified DOF id to one DOF id."""
+        name = ref.name if isinstance(ref, Joint) else _as_name(ref, field_name=field_name)
+        if "." in name and all(joint.name != name for joint in self.joints):
+            joint = self.get_joint(name.rsplit(".", 1)[0])
+            return joint.dof_id(joint.get_dof(name))
+        joint = self.get_joint(name)
+        if len(joint.dofs) != 1:
+            ids = [joint.dof_id(dof) for dof in joint.dofs]
+            raise ValidationError(
+                f"coupling {field_name} {joint.name!r} must name one DOF; it has {ids!r}"
+            )
+        return joint.dof_id(joint.dofs[0])
 
     def frame_in(
         self,
@@ -596,6 +672,7 @@ class RigidBodyAssembly:
             )
             for joint in self.joints
         )
+        _validate_couplings(self.couplings, resolved_joints)
         has_closed_loops = _graph_has_cycle(tuple(self.joints))
         transforms = _propagate_transforms(
             tuple(self.rigid_bodies),
@@ -611,17 +688,10 @@ class RigidBodyAssembly:
             reference_state=PhysicsState(transforms),
             has_closed_loops=has_closed_loops,
             scene=self.scene,
+            couplings=tuple(self.couplings),
         )
         reference = unresolved.validate_state(unresolved.reference_state)
-        return ResolvedRigidBodyAssembly(
-            name=unresolved.name,
-            rigid_bodies=unresolved.rigid_bodies,
-            joints=unresolved.joints,
-            articulations=unresolved.articulations,
-            reference_state=reference,
-            has_closed_loops=unresolved.has_closed_loops,
-            scene=unresolved.scene,
-        )
+        return replace(unresolved, reference_state=reference)
 
     def physics_state(
         self,
@@ -857,12 +927,62 @@ _LOOP_STEPS = 5
 _LOOP_TOLERANCE = 1e-6
 
 
+def _validate_couplings(couplings: Sequence[Coupling], joints: tuple[ResolvedJoint, ...]) -> None:
+    """Reject a coupling that no pose could honor, while the author can still fix it."""
+    limits: dict[str, tuple[float, float] | None] = {}
+    closers: set[str] = set()
+    for item in joints:
+        for dof in item.joint.dofs:
+            limits[item.joint.dof_id(dof)] = dof.limits
+            if item.exclude_from_articulation:
+                closers.add(item.joint.dof_id(dof))
+    for coupling in couplings:
+        for dof_id in (coupling.follower, coupling.driver):
+            if dof_id not in limits:
+                raise ValidationError(f"{coupling!r} names {dof_id!r}, which no joint has")
+            if dof_id in closers:
+                raise ValidationError(
+                    f"{coupling!r} uses {dof_id!r}, which closes a loop and has no position "
+                    "of its own; couple the joints of the articulation tree instead"
+                )
+        allowed, travel = limits[coupling.follower], limits[coupling.driver]
+        if allowed is None:
+            continue
+        if travel is None:
+            raise ValidationError(
+                f"{coupling!r} has a limited follower and an unlimited driver; give "
+                f"{coupling.driver!r} limits or remove the limits of {coupling.follower!r}"
+            )
+        reach = sorted(coupling.ratio * bound for bound in travel)
+        if reach[0] < allowed[0] - 1e-9 or reach[1] > allowed[1] + 1e-9:
+            raise ValidationError(
+                f"{coupling!r} moves {coupling.follower!r} over [{reach[0]:g}, {reach[1]:g}] "
+                f"but its limits are [{allowed[0]:g}, {allowed[1]:g}]; change the ratio or "
+                "the limits so the follower can reach every driver position"
+            )
+
+
+def _apply_couplings(
+    positions: Mapping[str, float], followers: Mapping[str, Coupling]
+) -> dict[str, float]:
+    """Give every follower the position its driver sets, through any chain of couplings."""
+
+    def value(dof_id: str) -> float:
+        coupling = followers.get(dof_id)
+        if coupling is None:
+            return positions.get(dof_id, 0.0)
+        return coupling.ratio * value(coupling.driver)
+
+    return {**positions, **{dof_id: value(dof_id) for dof_id in followers}}
+
+
 def _solve_closed_loops(
     bodies: tuple[RigidBody, ...],
     tree: tuple[Joint, ...],
     closures: tuple[Joint, ...],
     articulations: tuple[ResolvedArticulation, ...],
     positions: dict[str, float],
+    followers: Mapping[str, Coupling],
 ) -> dict[str, float]:
     """Solve unspecified tree DOFs so every excluded constraint stays closed.
 
@@ -886,7 +1006,7 @@ def _solve_closed_loops(
         for joint in path:
             for dof in joint.dofs:
                 dof_id = joint.dof_id(dof)
-                if dof_id not in positions and dof_id not in seen:
+                if dof_id not in positions and dof_id not in followers and dof_id not in seen:
                     seen.add(dof_id)
                     candidates.append((joint, dof))
 
@@ -895,7 +1015,7 @@ def _solve_closed_loops(
         for closure in active_closures
     }
     if not any(locked.values()):
-        return positions
+        return _apply_couplings(positions, followers)
 
     limits = tuple(dof.limits for _, dof in candidates)
     periodic = tuple(
@@ -909,7 +1029,8 @@ def _solve_closed_loops(
         result = {name: value * scale for name, value in positions.items()}
         for (joint, dof), value in zip(candidates, values, strict=True):
             result[joint.dof_id(dof)] = float(value)
-        return result
+        # A follower moves with whatever its driver is solved to.
+        return _apply_couplings(result, followers)
 
     def project(values: np.ndarray) -> np.ndarray:
         return np.asarray(

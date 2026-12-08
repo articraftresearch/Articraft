@@ -121,12 +121,12 @@ def _read_version(path: Path) -> dict[str, object]:
             if isinstance(endpoint, str) and endpoint != "WORLD":
                 roots.add(endpoint)
     _orient_joints(articulations, roots)
-    # A loop makes tree posing wrong rather than merely incomplete, so those
-    # models are posed by asking the SDK. Everything else stays on the tree
-    # walk, which needs no round trip per frame.
-    solves_on_server = any(joint["closes_loop"] for joint in articulations) and (
-        kinematics_from_usdz(path) is not None
-    )
+    # A loop or a coupling makes tree posing wrong rather than merely incomplete,
+    # so those models are posed by asking the SDK. Everything else stays on the
+    # tree walk, which needs no round trip per frame.
+    solves_on_server = any(
+        joint["closes_loop"] or joint.get("follows") for joint in articulations
+    ) and (kinematics_from_usdz(path) is not None)
     can_pose = solves_on_server or all(
         not joint["closes_loop"] and bool(joint["previewable"]) for joint in articulations
     )
@@ -162,6 +162,7 @@ def _read_joint(joint: Usd.Prim) -> dict[str, object]:
     # Only a single axis moves in the viewer; a d6 joint previews as fixed.
     dof = dofs[0] if joint_type in ("revolute", "prismatic") and dofs else None
     limits = dof["limits"] if dof else None
+    follows = next((entry["follows"]["dof"] for entry in dofs if entry.get("follows")), None)
     return {
         "name": _attribute(joint, "name", joint.GetName()),
         "type": joint_type if dof else "fixed",
@@ -180,6 +181,8 @@ def _read_joint(joint: Usd.Prim) -> dict[str, object]:
         # A loop closing joint is a constraint, not a place to hang the child;
         # the viewer must not reparent or pose along it.
         "closes_loop": bool(_usd_attribute(joint, "physics:excludeFromArticulation", False)),
+        # A coupled joint moves only with the joint it follows, so it gets no slider.
+        "follows": follows,
         "previewable": joint_type == "fixed" or dof is not None,
     }
 
@@ -353,6 +356,7 @@ def _rebuild_kinematics(obj: Usd.Prim, joints_scope: Usd.Prim) -> ResolvedRigidB
 
     resolved: list[ResolvedJoint] = []
     tree_joints: dict[str, list[Joint]] = {}
+    follows: list[tuple[str, str, float]] = []
     for prim in joints_scope.GetChildren():
         if not prim.GetAttribute("articraft:jointType"):
             raise ValueError("stage predates the rigid body graph")
@@ -367,13 +371,19 @@ def _rebuild_kinematics(obj: Usd.Prim, joints_scope: Usd.Prim) -> ResolvedRigidB
         endpoints = [str(_attribute(prim, f"body{end}")) for end in (0, 1)]
         if any(endpoint == "WORLD" for endpoint in endpoints):
             raise ValueError("world joints are not rebuilt")
+        entries = json.loads(str(_attribute(prim, "dofs", "[]")))
         dofs = tuple(
             JointDOF(
                 JointAxis(entry["axis"]),
                 limits=tuple(entry["limits"]) if entry.get("limits") else None,
             )
-            for entry in json.loads(str(_attribute(prim, "dofs", "[]")))
+            for entry in entries
         )
+        follows += [
+            (f"{name}.{entry['axis']}", entry["follows"]["dof"], entry["follows"]["ratio"])
+            for entry in entries
+            if entry.get("follows")
+        ]
         joint = assembly.joint(
             name,
             bodies[endpoints[0]].at(frames[0]),
@@ -408,6 +418,9 @@ def _rebuild_kinematics(obj: Usd.Prim, joints_scope: Usd.Prim) -> ResolvedRigidB
             )
         )
 
+    for follower, driver, ratio in follows:
+        assembly.couple(follower, driver, ratio=ratio)
+
     return ResolvedRigidBodyAssembly(
         name=assembly.name,
         rigid_bodies=tuple(bodies.values()),
@@ -416,6 +429,7 @@ def _rebuild_kinematics(obj: Usd.Prim, joints_scope: Usd.Prim) -> ResolvedRigidB
         reference_state=PhysicsState({name: np.identity(4) for name in bodies}, dof_positions={}),
         has_closed_loops=any(item.exclude_from_articulation for item in resolved),
         scene=PhysicsScene(),
+        couplings=tuple(assembly.couplings),
     )
 
 
@@ -423,12 +437,14 @@ def _solve_pose(model: ResolvedRigidBodyAssembly, values: dict[str, float]) -> d
     """Place every body for the joint values a slider produced."""
 
     positions: dict[str, float] = {}
+    followers = {coupling.follower for coupling in model.couplings}
     for item in model.joints:
         if item.exclude_from_articulation:
             continue  # a closure's value is derived, never driven
         for dof in item.joint.dofs:
-            if item.joint.name in values:
-                positions[item.joint.dof_id(dof)] = float(values[item.joint.name])
+            dof_id = item.joint.dof_id(dof)
+            if item.joint.name in values and dof_id not in followers:
+                positions[dof_id] = float(values[item.joint.name])
     state = model.forward_kinematics(positions)
     return {
         "bodies": {

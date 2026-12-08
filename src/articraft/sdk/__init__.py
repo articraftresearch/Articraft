@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from articraft.sdk._overlap import CollisionQuery, ContactInfo, mesh_overlaps
     from articraft.sdk.assembly import (
         Articulation,
+        Coupling,
         Joint,
         JointAxis,
         JointDOF,
@@ -140,6 +141,7 @@ _HOMES = {
     ),
     "articraft.sdk.assembly": (
         "Articulation",
+        "Coupling",
         "Joint",
         "JointAxis",
         "JointDOF",
@@ -220,6 +222,7 @@ __all__ = [
     "CollisionQuery",
     "ConeGeometry",
     "ContactInfo",
+    "Coupling",
     "CylinderGeometry",
     "DistanceFinding",
     "DomeGeometry",
