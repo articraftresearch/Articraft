@@ -1488,16 +1488,25 @@ class TestContext:
         if warnings:
             self.warn("Scale warning:\n" + "\n".join(warnings[:10]))
         # Limits are radians, so a hinge that swings past a full turn was most
-        # likely written in degrees: (0, 110) is seventeen turns, not a lid.
+        # likely written in degrees: (0, 110) is seventeen turns, not a lid. A
+        # coupled DOF is left alone, since a screw or a gear turns many times.
+        coupled = {
+            dof_id
+            for coupling in self.model.couplings
+            for dof_id in (coupling.follower, coupling.driver)
+        }
         for joint in self.model.joints:
             for dof in joint.dofs:
                 if dof.limits is None or not cast(JointAxis, dof.axis).is_rotational:
                     continue
+                if joint.dof_id(dof) in coupled:
+                    continue
                 if max(abs(limit) for limit in dof.limits) > 2.0 * math.pi:
                     self.warn(
-                        f"Rotation limits on {joint.dof_id(dof)!r} are "
-                        f"({dof.limits[0]:g}, {dof.limits[1]:g}) rad, more than one full turn. "
-                        "Limits are radians: use math.radians(...) if these are degrees."
+                        "Rotation limit warning:\n"
+                        f"{joint.dof_id(dof)!r} turns from {dof.limits[0]:g} to "
+                        f"{dof.limits[1]:g} rad, more than one full turn. Limits are radians: "
+                        "use math.radians(...) if these are degrees."
                     )
         return self._record(check_name, True)
 

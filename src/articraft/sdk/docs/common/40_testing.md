@@ -582,7 +582,8 @@ largest world bounds span of every named shape. It warns when a shape is larger 
 `outlier_ratio` times the median positive shape span.
 
 It also warns when a rotation limit is larger than one full turn. Such a limit is usually a
-value in degrees. Use `math.radians(...)` to convert it.
+value in degrees. Use `math.radians(...)` to convert it. A coupled joint, such as a lead screw,
+does not get this warning.
 
 This check is always nonblocking.
 

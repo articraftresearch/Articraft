@@ -338,17 +338,21 @@ def test_rotation_limits_past_a_full_turn_warn_that_limits_are_radians() -> None
         "hinge": JointDOF("rotY", limits=(0.0, 110.0)),
         "slide": JointDOF("transX", limits=(0.0, 110.0)),
         "knob": JointDOF("rotZ", limits=(-3.2, 3.2)),
+        "screw": JointDOF("rotX", limits=(0.0, 60.0)),
     }
     for name, dof in limits.items():
         part = model.rigid_body(f"{name}_part")
         add_box(part, "panel")
         model.joint(name, base.at(), part.at(), dofs=dof)
+    # A lead screw turns many times on purpose, so a coupled DOF is not suspect.
+    model.couple("slide", "screw")
     ctx = TestContext(model)
 
     assert ctx.warn_if_absurd_dimensions()
 
     assert ctx.report().warnings == (
-        "Rotation limits on 'hinge.rotY' are (0, 110) rad, more than one full turn. "
+        "Rotation limit warning:\n"
+        "'hinge.rotY' turns from 0 to 110 rad, more than one full turn. "
         "Limits are radians: use math.radians(...) if these are degrees.",
     )
 
