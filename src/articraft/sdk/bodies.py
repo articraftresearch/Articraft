@@ -114,11 +114,23 @@ class RigidBody:
         )
         return shape
 
+    def __repr__(self) -> str:
+        return f"RigidBody({self.name!r}, shapes={list(self._shapes)!r})"
+
+    @property
+    def shapes(self) -> dict[str, Geometry]:
+        """The named shapes on this body, in the order they were added."""
+
+        return {name: entry.geometry for name, entry in self._shapes.items()}
+
     def shape(self, name: str) -> Geometry:
         shape_name = _as_name(name, field_name="shape name")
         entry = self._shapes.get(shape_name)
         if entry is None:
-            raise ValidationError(f"unknown shape {shape_name!r} on rigid body {self.name!r}")
+            raise ValidationError(
+                f"unknown shape {shape_name!r} on rigid body {self.name!r}; "
+                f"its shapes are {list(self._shapes)!r}"
+            )
         return entry.geometry
 
     def at(self, source: FrameSource = None) -> BodyFrame:

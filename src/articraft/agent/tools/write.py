@@ -5,15 +5,13 @@ from typing import Any
 from articraft.agent.tools._core import Tool, ToolContext, display_path, schema, workspace_path
 
 
-async def run(context: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+async def run(context: ToolContext, args: dict[str, Any]) -> str:
     path = workspace_path(context.workspace, str(args["path"]))
     content = str(args["content"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-    return {
-        "path": display_path(context.workspace, path),
-        "bytes": len(content.encode("utf-8")),
-    }
+    size = len(content.encode("utf-8"))
+    return f"Wrote {display_path(context.workspace, path)} ({size} bytes)."
 
 
 TOOL = Tool(

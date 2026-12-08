@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_GEMINI_MODEL, Settings, get_settings
 
-_LONG_CONTEXT_THRESHOLD_TOKENS = 200_000
 # These models have a 1M API window; use the same conservative working budget as Codex.
 _AGENT_CONTEXT_WINDOW_TOKENS = 272_000
 
@@ -18,14 +18,19 @@ class _ModelSpec:
     input_price: float
     cached_input_price: float
     output_price: float
-    long_context_prices: tuple[float, float, float] | None = None
 
 
-# Prices are USD per million tokens for the Gemini Developer API Standard tier.
+# Prices are USD per million tokens for the Gemini Developer API Standard tier:
+# input, cached input, output. https://aistudio.google.com/docs/pricing
 _MODELS = {
-    "gemini-3.6-flash": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 1.50, 0.15, 7.50),
-    "gemini-3.5-flash-lite": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 0.30, 0.03, 2.50),
+    "gemini-4-carbon": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 4.00, 0.20, 20.00),
+    "gemini-4-neon": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 3.00, 0.15, 15.00),
+    "gemini-4-hydrogen": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 1.50, 0.075, 7.50),
+    "gemini-3.8-flash": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 0.75, 0.075, 3.75),
 }
+# Gemini 3.8 Flash leaves its introductory prices on this date.
+_FLASH_STANDARD_PRICING_START = date(2027, 1, 1)
+_FLASH_STANDARD_SPEC = _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 1.50, 0.15, 7.50)
 KNOWN_MODELS = tuple(sorted(_MODELS))
 
 
@@ -51,6 +56,7 @@ class GeminiModel:
                 input=_input_steps(messages),
                 system_instruction=_instructions(messages) or None,
                 tools=_tools(tools or []) or None,
+                generation_config={"thinking_level": self.config.reasoning_effort},
                 store=False,
             )
         except ModelError:
@@ -165,7 +171,7 @@ def _input_steps(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "call_id": call_id,
                 "result": _function_result_content(output),
             }
-            if _function_result_is_error(output):
+            if message.get("is_error"):
                 result["is_error"] = True
             steps.append(result)
         elif message.get("role") == "user":
@@ -258,24 +264,6 @@ def _result_text(output: Any) -> str:
     if isinstance(output, str):
         return output
     return json.dumps(output)
-
-
-def _function_result_is_error(output: Any) -> bool:
-    if isinstance(output, list):
-        output = next(
-            (
-                item.get("text")
-                for item in output
-                if isinstance(item, dict) and item.get("type") == "input_text"
-            ),
-            None,
-        )
-    if isinstance(output, str):
-        try:
-            output = json.loads(output)
-        except json.JSONDecodeError:
-            return False
-    return isinstance(output, dict) and "error" in output
 
 
 def _image_content(image_url: str, detail: str) -> dict[str, str] | None:
@@ -374,25 +362,21 @@ def _value(value: Any, name: str) -> Any:
     return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
 
 
-def _response_cost(model: str, usage: dict[str, int]) -> float:
+def _response_cost(model: str, usage: dict[str, int], *, today: date | None = None) -> float:
     spec = _MODELS.get(model)
     if spec is None or not usage:
         return 0.0
+    if model == "gemini-3.8-flash" and (today or date.today()) >= _FLASH_STANDARD_PRICING_START:
+        spec = _FLASH_STANDARD_SPEC
 
-    prices = (spec.input_price, spec.cached_input_price, spec.output_price)
-    input_tokens = usage.get("input_tokens", 0)
-    if input_tokens > _LONG_CONTEXT_THRESHOLD_TOKENS and spec.long_context_prices is not None:
-        prices = spec.long_context_prices
-
-    input_price, cached_input_price, output_price = prices
     cached_tokens = usage.get("cached_input_tokens", 0)
-    uncached_tokens = max(0, input_tokens - cached_tokens)
+    uncached_tokens = max(0, usage.get("input_tokens", 0) - cached_tokens)
     billed_output_tokens = usage.get("output_tokens", 0) + usage.get("thought_tokens", 0)
     return round(
         (
-            uncached_tokens * input_price
-            + cached_tokens * cached_input_price
-            + billed_output_tokens * output_price
+            uncached_tokens * spec.input_price
+            + cached_tokens * spec.cached_input_price
+            + billed_output_tokens * spec.output_price
         )
         / 1_000_000,
         8,

@@ -21,6 +21,7 @@ from articraft.agent.images import PreparedImage, prepare_image
 from articraft.agent.protocols import ContextSummarizer, Model, Workspace
 from articraft.agent.record import Record, append_conversation
 from articraft.agent.tools import ToolContext
+from articraft.agent.tools._exec import still_running
 from articraft.settings import DEFAULT_MAX_TURNS
 
 PROMPT_SLUG_MAX_LENGTH = 48
@@ -185,7 +186,7 @@ class Agent:
         reasoning_effort = getattr(
             model_config,
             "selected_reasoning_effort",
-            getattr(model_config, "openai_reasoning_effort", ""),
+            getattr(model_config, "reasoning_effort", ""),
         )
         context_window_tokens = int(getattr(self.model, "context_window_tokens", 0) or 0)
         self._emit(
@@ -400,23 +401,26 @@ class Agent:
             started.append(time.perf_counter())
 
         completed = await asyncio.gather(*(self._run_tool(context, call) for call in tool_calls))
-        for call, (item, payload), tool_started in zip(
+        for call, (item, text, is_error), tool_started in zip(
             tool_calls,
             completed,
             started,
             strict=True,
         ):
             self.messages.append(item)
+            # The log keeps the text the model read and leaves image payloads out.
             append_conversation(
                 conversation_path,
-                tools.result_item(str(call["id"]), payload),
+                tools.result_item(str(call["id"]), text, is_error=is_error),
             )
             self._emit(
                 events.ToolFinished(
                     str(call["id"]),
                     str(call["name"]),
-                    _display_payload(context, str(call["name"]), payload),
+                    text,
+                    is_error,
                     round(time.perf_counter() - tool_started, 4),
+                    None if is_error else _compile_details(context, str(call["name"]), text),
                 )
             )
 
@@ -424,7 +428,8 @@ class Agent:
         self,
         context: ToolContext,
         call: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    ) -> tuple[dict[str, Any], str, bool]:
+        """Run one tool call. Returns its conversation item, its text, and whether it failed."""
         name = str(call["name"])
         call_id = str(call["id"])
         try:
@@ -432,43 +437,26 @@ class Agent:
                 raise ValueError(f"tool is not available for this model: {name}")
             live_sessions = context.exec_sessions.live_ids()
             if live_sessions and name != "write_stdin":
-                raise ValueError(
-                    "finish the running exec_command with write_stdin before calling "
-                    f"{name} (session_id={live_sessions[0]})"
-                )
-            tool = tools.get(name)
-            result = await tool.run(context, _arguments(call))
-            if isinstance(result, tools.ToolResult):
-                payload = {"result": result.output}
-                item = tools.result_item(
-                    call_id,
-                    payload,
-                    content_items=result.content_items,
-                )
-                return item, payload
-            payload = {"result": result}
+                raise ValueError(still_running(live_sessions[0], f"calling {name}"))
+            result = await tools.get(name).run(context, _arguments(call))
         except Exception as exc:
-            payload = {"error": str(exc)}
-        return tools.result_item(call_id, payload), payload
+            text = f"Error: {exc}"
+            return tools.result_item(call_id, text, is_error=True), text, True
+        if isinstance(result, tools.ToolResult):
+            item = tools.result_item(call_id, result.text, content_items=result.content_items)
+            return item, result.text, False
+        return tools.result_item(call_id, result), result, False
 
 
-def _display_payload(
-    context: ToolContext,
-    name: str,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
+def _compile_details(context: ToolContext, name: str, text: str) -> dict[str, Any] | None:
     """Give the TUI full compile details without adding them to model context."""
-    if name != "compile" or "result" not in payload:
-        return payload
-    compact_result = payload["result"]
-    if not isinstance(compact_result, dict):
-        return payload
-    full_result = context.compile_result
-    if compact_result.get("status") == "success":
-        full_result = context.successful_compile_result or full_result
-    if not isinstance(full_result, dict):
-        return payload
-    return {**payload, "result": full_result}
+    if name != "compile":
+        return None
+    for result in (context.successful_compile_result, context.compile_result):
+        report = result.get("compile_report") if result else None
+        if isinstance(report, dict) and report.get("signals_text") == text:
+            return dict(result or {})
+    return None
 
 
 async def _finish_cleanup(

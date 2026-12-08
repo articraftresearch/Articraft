@@ -134,7 +134,7 @@ def test_generate_routes_inputs_and_returns_typed_paths(monkeypatch, tmp_path: P
     result = articraft.generate(
         "a fan",
         provider="anthropic",
-        model="claude-opus-5",
+        model="claude-opus-5-5",
         image=image,
         output_dir=tmp_path / "runs",
         on_event=seen.append,
@@ -152,7 +152,7 @@ def test_generate_routes_inputs_and_returns_typed_paths(monkeypatch, tmp_path: P
     assert result.token_usage == {"input_tokens": 10}
     assert result.compile_report == {"shapes": 3}
     assert captured["settings"].provider == "anthropic"
-    assert captured["settings"].anthropic_model == "claude-opus-5"
+    assert captured["settings"].anthropic_model == "claude-opus-5-5"
     assert captured["settings"].output_dir == tmp_path / "runs"
     assert captured["env_kwargs"] == {
         "output_dir": tmp_path / "runs",

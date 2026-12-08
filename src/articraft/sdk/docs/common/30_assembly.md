@@ -89,6 +89,9 @@ Shapes in one body can overlap. Overlap a protrusion with its supporting surface
 body connected.
 
 Use `body.shape(name)` to get a shape. Use `model.get_rigid_body(body_or_name)` to get a body.
+Read `body.shapes` for every named shape on a body, in the order you added them.
+
+A failed lookup names the bodies, joints, or shapes that exist.
 
 ## Geometry frames
 

@@ -49,6 +49,8 @@ JointDOF(axis: JointAxis, limits: tuple[float, float] | None = None)
 
 All unlisted axes are locked. Translation limits use meters. Rotation limits use radians.
 
+`axis` also accepts the value or the name of an axis, such as `"rotZ"` or `"ROT_Z"`.
+
 Each limit range must include zero. Omit `limits` when the axis has no bounds.
 
 ## `model.joint(...)`
@@ -61,9 +63,11 @@ model.joint(
     endpoint0: BodyFrame,
     endpoint1: BodyFrame,
     *,
-    dofs: Iterable[JointDOF] = (),
+    dofs: Iterable[JointDOF] | JointDOF = (),
 ) -> Joint
 ```
+
+Pass one `JointDOF` directly when the joint has one freedom.
 
 The endpoints are equal peers. Neither endpoint is the parent. One endpoint can use
 `WORLD.at(...)`.

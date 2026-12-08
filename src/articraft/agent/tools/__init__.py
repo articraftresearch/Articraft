@@ -6,6 +6,7 @@ from articraft.agent.tools._core import Tool, ToolContext, ToolResult, result_it
 from articraft.agent.tools.compile import TOOL as compile_tool
 from articraft.agent.tools.edit import TOOL as edit_tool
 from articraft.agent.tools.exec_command import TOOL as exec_command_tool
+from articraft.agent.tools.grep import TOOL as grep_tool
 from articraft.agent.tools.read import TOOL as read_tool
 from articraft.agent.tools.view_image import TOOL as view_image_tool
 from articraft.agent.tools.write import TOOL as write_tool
@@ -15,6 +16,7 @@ TOOLS: dict[str, Tool[Any]] = {
     tool.name: tool
     for tool in (
         read_tool,
+        grep_tool,
         view_image_tool,
         edit_tool,
         write_tool,
@@ -35,8 +37,8 @@ def get(name: Literal["view_image"]) -> Tool[ToolResult]: ...
 
 @overload
 def get(
-    name: Literal["read", "edit", "write", "exec_command", "write_stdin", "compile"],
-) -> Tool[dict[str, Any]]: ...
+    name: Literal["read", "grep", "edit", "write", "exec_command", "write_stdin", "compile"],
+) -> Tool[str]: ...
 
 
 @overload

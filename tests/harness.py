@@ -94,34 +94,31 @@ class ModelQuery:
             for content in (str(message.get("content")) for message in self.messages)
         )
 
-    def tool_outputs(self) -> list[dict[str, Any]]:
-        """Parsed ``function_call_output`` payloads the model has seen so far."""
+    def tool_outputs(self) -> list[str]:
+        """The text of each tool result the model has seen so far."""
         return _tool_outputs(self.messages)
 
 
-def _tool_outputs(messages: Messages) -> list[dict[str, Any]]:
+def _tool_outputs(messages: Messages) -> list[str]:
     return [
-        _tool_output_payload(message)
+        _tool_output_text(message)
         for message in messages
         if message.get("type") == "function_call_output"
     ]
 
 
-def _tool_output_payload(message: dict[str, Any]) -> dict[str, Any]:
-    output = message.get("output") or "{}"
+def _tool_output_text(message: dict[str, Any]) -> str:
+    output = message.get("output") or ""
     if isinstance(output, list):
-        output = next(
+        return next(
             (
-                item.get("text")
+                str(item.get("text") or "")
                 for item in output
                 if isinstance(item, dict) and item.get("type") == "input_text"
             ),
-            "{}",
+            "",
         )
-    if isinstance(output, dict):
-        return output
-    parsed = json.loads(str(output))
-    return parsed if isinstance(parsed, dict) else {}
+    return str(output)
 
 
 def _record_query(
@@ -189,7 +186,7 @@ class ModelIdentity:
     """The model attributes the agent harness reads through ``model.config``."""
 
     openai_model: str = "gpt-test"
-    openai_reasoning_effort: str = "low"
+    reasoning_effort: str = "low"
 
 
 class ScriptedModel:
@@ -547,8 +544,8 @@ class RunArtifacts:
     def conversation(self) -> list[dict[str, Any]]:
         return read_conversation(self.run_dir / "conversation.jsonl")
 
-    def tool_outputs(self) -> list[dict[str, Any]]:
-        """Parsed tool result payloads from the persisted conversation."""
+    def tool_outputs(self) -> list[str]:
+        """The text of each tool result in the persisted conversation."""
         return _tool_outputs(self.conversation)
 
 
@@ -621,7 +618,7 @@ def stub_schema(name: str) -> dict[str, Any]:
 def compile_success_tool() -> Tool:
     """A fake ``compile`` tool that always succeeds and mints a USDZ file."""
 
-    async def run_compile(context: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    async def run_compile(context: ToolContext, args: dict[str, Any]) -> str:
         usdz = context.run_dir / "result" / "usdz" / "0000.usdz"
         usdz.parent.mkdir(parents=True, exist_ok=True)
         usdz.write_bytes(b"test-usdz")
@@ -629,7 +626,7 @@ def compile_success_tool() -> Tool:
         context.compile_result = result
         context.successful_compile_result = result
         context.successful_compile_digest = workspace_digest(context.workspace)
-        return dict(result)
+        return "status=success"
 
     return Tool("compile", stub_schema("compile"), run_compile)
 

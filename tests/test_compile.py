@@ -68,6 +68,15 @@ def test_compile_path_exports_usdz_but_only_updates_attempt_data(tmp_path) -> No
     assert result["compile_report"]["status"] == "success"
     assert result["compile_report"]["counts"]["failures"] == 0
     assert "<compile_signals>" in result["compile_report"]["signals_text"]
+    assert result["model_summary"] == (
+        "object: 1 rigid body, 0 joints, 0.2 x 0.2 x 0.1 m overall (x y z)\n"
+        "rigid bodies (world bounds in m):\n"
+        "  base  x -0.1..0.1  y -0.1..0.1  z -0.05..0.05  shapes: body"
+    )
+    assert (
+        f"<model>\n{result['model_summary']}\n</model>"
+        in (result["compile_report"]["signals_text"])
+    )
     assert result["compile_stats"]["total_seconds"] > 0.0
     assert result["compile_stats"]["model"] == {
         "parts": 1,

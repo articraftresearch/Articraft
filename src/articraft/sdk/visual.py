@@ -465,12 +465,23 @@ def _world_meshes(
     selected_parts: tuple[str, ...],
     selected_shapes: tuple[tuple[str, str], ...],
 ) -> list[_RenderMesh]:
-    model.validate()
+    bodies = model.resolve().rigid_bodies
     selected = set(selected_parts)
     selected_shape_set = set(selected_shapes)
+    known = {(part.name, name) for part in bodies for name in part.shapes}
+    unknown = sorted(selected - {part.name for part in bodies}) + [
+        pair for pair in selected_shapes if pair not in known
+    ]
+    if unknown:
+        # A misspelled name would otherwise just render less, and look like a model defect.
+        raise ValidationError(
+            f"visual selection names geometry this model does not have: {unknown!r}. "
+            "selected_parts takes rigid body names and selected_shapes takes "
+            f"(rigid body, shape) pairs; this model has {sorted(known)[:12]!r}"
+        )
     transforms = MeshCollisionKernel(model, mesh_tolerance=mesh_tolerance).world_transforms(pose)
     rendered: list[_RenderMesh] = []
-    for part in model.resolve().rigid_bodies:
+    for part in bodies:
         if selected and part.name not in selected:
             continue
         for shape in part._iter_shapes():

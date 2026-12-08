@@ -45,8 +45,12 @@ class ToolStarted:
 class ToolFinished:
     call_id: str
     name: str
-    payload: dict[str, Any]
+    output: str
+    """The text the model read."""
+    is_error: bool = False
     duration: float | None = None
+    compile_result: dict[str, Any] | None = None
+    """Full compile details for display. The model reads only ``output``."""
 
 
 @dataclass(frozen=True)

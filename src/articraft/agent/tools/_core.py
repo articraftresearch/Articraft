@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -60,15 +59,19 @@ class ToolContext:
 
 @dataclass(frozen=True)
 class ToolResult:
-    output: dict[str, Any]
+    """A result that carries images beside its text."""
+
+    text: str
     content_items: list[dict[str, Any]]
 
 
-ToolOutput = TypeVar("ToolOutput", covariant=True)
+ToolOutput = TypeVar("ToolOutput", str, ToolResult, covariant=True)
 
 
 @dataclass(frozen=True)
 class Tool(Generic[ToolOutput]):
+    """A tool returns the plain text the model reads, and raises to report a failure."""
+
     name: str
     schema: dict[str, Any]
     run: Callable[[ToolContext, dict[str, Any]], Awaitable[ToolOutput]]
@@ -122,6 +125,11 @@ def readable_path(workspace: Path, raw: str) -> Path:
         return docs_target
 
 
+def listed(path: Path) -> bool:
+    """Whether a directory entry is worth listing or searching: no dotfiles, no caches."""
+    return not path.name.startswith(".") and path.name != "__pycache__"
+
+
 def display_path(workspace: Path, path: Path) -> str:
     try:
         return path.resolve().relative_to(workspace.resolve()).as_posix()
@@ -130,17 +138,28 @@ def display_path(workspace: Path, path: Path) -> str:
         return (WORKSPACE_SDK_DOCS_ROOT / path.resolve().relative_to(docs_root)).as_posix()
 
 
+def with_note(text: str, note: str) -> str:
+    """Put a bracketed note after the text, so guidance never reads as file content."""
+    if not note:
+        return text
+    return f"{text}\n\n[{note}]" if text else f"[{note}]"
+
+
 def result_item(
     call_id: str,
-    payload: dict[str, Any],
+    text: str,
     *,
+    is_error: bool = False,
     content_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    text = json.dumps(payload)
+    """The conversation item for one tool result. The model reads ``text`` as it is."""
     output: str | list[dict[str, Any]] = text
-    if content_items is not None:
+    if content_items:
         output = [{"type": "input_text", "text": text}, *content_items]
-    return {"type": "function_call_output", "call_id": call_id, "output": output}
+    item: dict[str, Any] = {"type": "function_call_output", "call_id": call_id, "output": output}
+    if is_error:
+        item["is_error"] = True
+    return item
 
 
 def workspace_digest(workspace: Path) -> str:

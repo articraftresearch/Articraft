@@ -25,7 +25,7 @@ assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
 
 def test_compile_results_still_reach_the_agent_as_feedback(tmp_path: Path) -> None:
     from articraft.agent.tools import ToolContext
-    from articraft.agent.tools.compile import _compact_result, _internal_result
+    from articraft.agent.tools.compile import _internal_result, _signals
     from articraft.agent.workspace.local import LocalWorkspace, _finalize_result
     from articraft.compiler.result import CompileResult
 
@@ -33,7 +33,7 @@ def test_compile_results_still_reach_the_agent_as_feedback(tmp_path: Path) -> No
     run = workspace.create_run("feedback-test")
     context = ToolContext(workspace, run, run / "workspace")
     payload = _finalize_result(CompileResult(status="error", error="test failure"), 1)
-    feedback = _compact_result(_internal_result(context, payload))
-    assert feedback["status"] == "error"
-    assert "test failure" in feedback["compile_signals"]
+    feedback = _signals(_internal_result(context, payload))
+    assert feedback.startswith("<compile_signals>")
+    assert "test failure" in feedback
     assert context.consecutive_compile_failures == 1

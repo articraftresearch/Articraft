@@ -175,7 +175,7 @@ def _resolved_settings(
         for key, value in (
             ("provider", provider),
             ("output_dir", output_dir),
-            ("openai_reasoning_effort", effort),
+            ("reasoning_effort", effort),
             ("compile_timeout_seconds", compile_timeout),
             # The CLI flag only turns the lane on; leaving it off preserves
             # the environment or .env setting.

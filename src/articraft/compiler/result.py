@@ -32,6 +32,8 @@ class CompilePayload(_CompilePayloadBase, total=False):
     """
 
     compile_stats: dict[str, Any]
+    # What was built -- sizes, bodies, joints -- once the model is valid.
+    model_summary: str
 
     # Attached by the workspace once the subprocess is collected.
     returncode: int | None
@@ -54,6 +56,7 @@ class CompileResult:
     error: str = ""
     traceback: str = ""
     compile_stats: dict[str, Any] | None = None
+    model_summary: str = ""
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> CompileResult:
@@ -68,6 +71,7 @@ class CompileResult:
             error=str(payload.get("error") or ""),
             traceback=str(payload.get("traceback") or ""),
             compile_stats=dict(compile_stats) if isinstance(compile_stats, dict) else None,
+            model_summary=str(payload.get("model_summary") or ""),
         )
 
     def to_payload(
@@ -88,6 +92,8 @@ class CompileResult:
         }
         if self.compile_stats is not None:
             payload["compile_stats"] = self.compile_stats
+        if self.model_summary:
+            payload["model_summary"] = self.model_summary
         if include_returncode:
             payload["returncode"] = returncode
         return payload

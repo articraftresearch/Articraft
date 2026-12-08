@@ -49,11 +49,7 @@ class JointDOF:
     limits: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
-        try:
-            axis = self.axis if isinstance(self.axis, JointAxis) else JointAxis(str(self.axis))
-        except ValueError as exc:
-            raise ValidationError(f"unknown joint axis: {self.axis!r}") from exc
-        object.__setattr__(self, "axis", axis)
+        object.__setattr__(self, "axis", _as_axis(self.axis))
         if self.limits is None:
             return
         if isinstance(self.limits, (str, bytes)):
@@ -71,6 +67,18 @@ class JointDOF:
         if not lower <= 0.0 <= upper:
             raise ValidationError("joint DOF limits must contain the zero configuration")
         object.__setattr__(self, "limits", (lower, upper))
+
+
+def _as_axis(value: object) -> JointAxis:
+    """A joint axis from the enum, its value (``rotZ``), or its name (``ROT_Z``)."""
+
+    text = str(value).strip()
+    for axis in JointAxis:
+        if value is axis or text in (axis.value, axis.name):
+            return axis
+    raise ValidationError(
+        f"unknown joint axis: {value!r}; use one of {[axis.value for axis in JointAxis]!r}"
+    )
 
 
 JointEndpoint: TypeAlias = RigidBody | _WorldEndpoint
@@ -111,6 +119,18 @@ class Joint:
         if self.body0 is self.body1:
             raise ValidationError(f"joint {self.name!r} endpoints cannot be the same")
 
+    def __repr__(self) -> str:
+        ends = " -> ".join(
+            "WORLD" if body is WORLD else cast(RigidBody, body).name
+            for body in (self.body0, self.body1)
+        )
+        freedoms = ", ".join(
+            cast(JointAxis, dof.axis).value
+            + ("" if dof.limits is None else f"[{dof.limits[0]:g}, {dof.limits[1]:g}]")
+            for dof in self.dofs
+        )
+        return f"Joint({self.name!r}, {ends}, {freedoms or 'fixed'})"
+
     @property
     def is_fixed(self) -> bool:
         return not self.dofs
@@ -135,10 +155,7 @@ class Joint:
                 raise ValidationError(
                     f"DOF {dof!r} belongs to joint {joint_name!r}, not {self.name!r}"
                 )
-        try:
-            axis = JointAxis(value)
-        except ValueError as exc:
-            raise ValidationError(f"unknown joint axis: {value!r}") from exc
+        axis = _as_axis(value)
         for authored in self.dofs:
             if authored.axis == axis:
                 return authored
@@ -172,6 +189,10 @@ class Articulation:
             if any(not isinstance(joint, Joint) for joint in joints):
                 raise ValidationError(f"articulation {self.name!r} joints must be Joint values")
             object.__setattr__(self, "joints", joints)
+
+    def __repr__(self) -> str:
+        joints = None if self.joints is None else [joint.name for joint in self.joints]
+        return f"Articulation({self.name!r}, root={self.root.name}, joints={joints!r})"
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -263,14 +284,14 @@ class ResolvedRigidBodyAssembly:
         for candidate in self.rigid_bodies:
             if candidate.name == name:
                 return candidate
-        raise ValidationError(f"unknown rigid body: {name!r}")
+        raise ValidationError(_unknown("rigid body", name, self.rigid_bodies))
 
     def get_joint(self, joint: JointRef) -> ResolvedJoint:
         name = joint.name if isinstance(joint, Joint) else _as_name(joint, field_name="joint")
         for candidate in self.joints:
             if candidate.joint.name == name:
                 return candidate
-        raise ValidationError(f"unknown joint: {name!r}")
+        raise ValidationError(_unknown("joint", name, [item.joint for item in self.joints]))
 
     def world_transforms(self, state: PhysicsState | None = None) -> dict[str, Mat4]:
         checked = self.validate_state(state or self.reference_state)
@@ -437,6 +458,11 @@ class RigidBodyAssembly:
         if not isinstance(self.scene, PhysicsScene):
             raise ValidationError(f"assembly {self.name!r} scene must be a PhysicsScene")
 
+    def __repr__(self) -> str:
+        bodies = [body.name for body in self.rigid_bodies]
+        joints = [joint.name for joint in self.joints]
+        return f"RigidBodyAssembly({self.name!r}, rigid_bodies={bodies!r}, joints={joints!r})"
+
     @property
     def meters_per_unit(self) -> float:
         return 1.0
@@ -464,7 +490,7 @@ class RigidBodyAssembly:
         endpoint0: BodyFrame,
         endpoint1: BodyFrame,
         *,
-        dofs: Iterable[JointDOF] = (),
+        dofs: Iterable[JointDOF] | JointDOF = (),
     ) -> Joint:
         if not isinstance(endpoint0, BodyFrame) or not isinstance(endpoint1, BodyFrame):
             raise ValidationError("joint endpoints must be body.at(...) or WORLD.at(...) frames")
@@ -474,7 +500,7 @@ class RigidBodyAssembly:
             frame0=endpoint0.frame,
             body1=self._endpoint(endpoint1.body, field_name="endpoint1"),
             frame1=endpoint1.frame,
-            dofs=tuple(dofs),
+            dofs=(dofs,) if isinstance(dofs, JointDOF) else tuple(dofs),
         )
         if any(existing.name == joint.name for existing in self.joints):
             raise ValidationError(f"duplicate joint name: {joint.name!r}")
@@ -528,14 +554,14 @@ class RigidBodyAssembly:
         for existing in self.rigid_bodies:
             if existing.name == name:
                 return existing
-        raise ValidationError(f"unknown rigid body: {name!r}")
+        raise ValidationError(_unknown("rigid body", name, self.rigid_bodies))
 
     def get_joint(self, joint: JointRef) -> Joint:
         name = joint.name if isinstance(joint, Joint) else _as_name(joint, field_name="joint")
         for existing in self.joints:
             if existing.name == name:
                 return existing
-        raise ValidationError(f"unknown joint: {name!r}")
+        raise ValidationError(_unknown("joint", name, self.joints))
 
     def get_articulation(self, articulation: str | Articulation) -> Articulation:
         name = (
@@ -546,7 +572,7 @@ class RigidBodyAssembly:
         for existing in self.articulations:
             if existing.name == name:
                 return existing
-        raise ValidationError(f"unknown articulation: {name!r}")
+        raise ValidationError(_unknown("articulation", name, self.articulations))
 
     def validate(self) -> None:
         self.resolve()
@@ -676,8 +702,15 @@ def _validate_members(assembly: RigidBodyAssembly) -> None:
             raise ValidationError(
                 f"articulation {articulation.name!r} root joint is outside this assembly"
             )
-    if not _graph_connected(tuple(assembly.rigid_bodies), tuple(assembly.joints)):
-        raise ValidationError("assembly rigid bodies must form one connected joint graph")
+    joined = _reached(assembly.rigid_bodies[0], assembly.joints)
+    stranded = [body.name for body in assembly.rigid_bodies if body not in joined]
+    if stranded:
+        raise ValidationError(
+            "assembly rigid bodies must form one connected joint graph; "
+            f"{stranded!r} have no joint path to {assembly.rigid_bodies[0].name!r}. "
+            "Connect each one with model.joint(...) -- no dofs makes a fixed joint -- "
+            "or add geometry that never moves on its own to the body it belongs to"
+        )
 
 
 def _resolve_articulations(
@@ -1155,31 +1188,26 @@ def _frame_matrix(frame: JointFrame) -> Mat4:
     return matrix
 
 
-def _graph_connected(bodies: tuple[RigidBody, ...], joints: tuple[Joint, ...]) -> bool:
-    if len(bodies) <= 1:
-        return True
-    nodes: set[JointEndpoint] = set(bodies)
-    if any(WORLD in (joint.body0, joint.body1) for joint in joints):
-        nodes.add(WORLD)
-    return _nodes_connected(nodes, joints)
-
-
 def _nodes_connected(nodes: set[JointEndpoint], joints: Iterable[Joint]) -> bool:
-    if not nodes:
-        return True
-    adjacency: dict[JointEndpoint, set[JointEndpoint]] = {node: set() for node in nodes}
+    return not nodes or nodes <= _reached(next(iter(nodes)), joints)
+
+
+def _reached(start: JointEndpoint, joints: Iterable[Joint]) -> set[JointEndpoint]:
+    """Every endpoint a walk along the joints can reach from ``start``."""
+
+    adjacency: dict[JointEndpoint, set[JointEndpoint]] = {}
     for joint in joints:
         adjacency.setdefault(joint.body0, set()).add(joint.body1)
         adjacency.setdefault(joint.body1, set()).add(joint.body0)
     visited: set[JointEndpoint] = set()
-    stack = [next(iter(nodes))]
+    stack = [start]
     while stack:
         node = stack.pop()
         if node in visited:
             continue
         visited.add(node)
         stack.extend(adjacency.get(node, set()) - visited)
-    return nodes <= visited
+    return visited
 
 
 def _graph_has_cycle(joints: tuple[Joint, ...]) -> bool:
@@ -1205,6 +1233,12 @@ def _edge_graph_has_cycle(joints: Iterable[Joint]) -> bool:
             return True
         parent[root1] = root0
     return False
+
+
+def _unknown(kind: str, name: str, known: Iterable[RigidBody | Joint | Articulation]) -> str:
+    """A failed lookup names what exists, so the next attempt does not have to guess."""
+
+    return f"unknown {kind}: {name!r}; this assembly has {[item.name for item in known]!r}"
 
 
 def _body_name(value: RigidBodyRef, *, field_name: str) -> str:

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import shlex
 import sys
 import time
@@ -78,8 +79,78 @@ def test_read_text_with_offset_and_limit(tmp_path) -> None:
     ctx.workspace.joinpath("notes.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
 
     result = run(get("read").run(ctx, {"path": "notes.txt", "offset": 2, "limit": 1}))
+    rest = run(get("read").run(ctx, {"path": "notes.txt", "offset": 3}))
 
-    assert result == {"path": "notes.txt", "text": "L2: two"}
+    # The text comes back as written, so it can be copied straight into an edit.
+    assert result == "two\n\n[Showing lines 2-2 of 3. Use offset=3 to continue.]"
+    assert rest == "three"
+    with pytest.raises(ValueError, match=r"past the end of notes.txt \(3 lines\)"):
+        run(get("read").run(ctx, {"path": "notes.txt", "offset": 9}))
+
+
+def test_read_lists_a_directory_and_names_what_a_missing_path_could_be(tmp_path) -> None:
+    ctx = context(tmp_path)
+    ctx.workspace.joinpath("qa").mkdir()
+    ctx.workspace.joinpath(".hidden").write_text("", encoding="utf-8")
+
+    listing = run(get("read").run(ctx, {"path": "."}))
+    examples = run(get("read").run(ctx, {"path": "docs/sdk/examples"}))
+
+    assert listing == "docs/\nqa/\nmain.py"
+    assert "hollow_shell.py" in examples.splitlines()
+
+    with pytest.raises(ValueError) as close:
+        run(get("read").run(ctx, {"path": "docs/sdk/common/30_assembly"}))
+    with pytest.raises(ValueError) as far:
+        run(get("read").run(ctx, {"path": "notes/plan.txt"}))
+
+    assert str(close.value) == (
+        "docs/sdk/common/30_assembly does not exist. Did you mean docs/sdk/common/30_assembly.md?"
+    )
+    assert str(far.value) == (
+        "notes/plan.txt does not exist. The workspace contains: docs/, qa/, main.py"
+    )
+    # The host layout stays out of what the model reads.
+    assert str(tmp_path) not in str(close.value) + str(far.value)
+
+
+def test_grep_searches_the_workspace_and_sdk_docs(tmp_path) -> None:
+    ctx = context(tmp_path)
+    ctx.workspace.joinpath("notes.txt").write_text("alpha\nbeta loft(\ngamma\n", encoding="utf-8")
+
+    everywhere = run(get("grep").run(ctx, {"pattern": r"^alpha$|^# Section lofts"}))
+    literal = run(get("grep").run(ctx, {"pattern": "loft(", "path": "notes.txt", "context": 1}))
+    nothing = run(get("grep").run(ctx, {"pattern": "BETA", "path": "notes.txt"}))
+    folded = run(
+        get("grep").run(ctx, {"pattern": "BETA", "path": "notes.txt", "ignore_case": True})
+    )
+
+    assert everywhere == (
+        "notes.txt:1: alpha\ndocs/sdk/mesh/30_section_lofts.md:1: # Section lofts"
+    )
+    assert literal == (
+        "notes.txt-1- alpha\nnotes.txt:2: beta loft(\nnotes.txt-3- gamma\n\n"
+        "[The pattern is not a valid regular expression, so it was matched as text.]"
+    )
+    assert nothing == "[No matches. Try a shorter pattern or ignore_case.]"
+    assert folded == "notes.txt:2: beta loft("
+    with pytest.raises(ValueError, match="inside"):
+        run(get("grep").run(ctx, {"pattern": "x", "path": "../outside"}))
+    with pytest.raises(ValueError, match=r"^missing does not exist$"):
+        run(get("grep").run(ctx, {"pattern": "x", "path": "missing"}))
+
+
+def test_grep_caps_matches_and_shows_this_sdk_before_vendored_docs(tmp_path) -> None:
+    ctx = context(tmp_path)
+
+    result = run(get("grep").run(ctx, {"pattern": "the"}))
+
+    matches, _, note = result.partition("\n\n[")
+    lines = matches.splitlines()
+    assert len(lines) == 60
+    assert not any(line.startswith("docs/sdk/build123d/") for line in lines)
+    assert note.startswith("Showing the first 60 of ")
+    assert "docs/sdk/build123d/" in note
 
 
 def test_workspace_tools_handle_default_relative_run_dir(monkeypatch, tmp_path) -> None:
@@ -97,9 +168,9 @@ def test_workspace_tools_handle_default_relative_run_dir(monkeypatch, tmp_path) 
         )
     )
 
-    assert write_result == {"path": "main.py", "bytes": 4}
-    assert read_result == {"path": "main.py", "text": "L1: old"}
-    assert edit_result == {"path": "main.py", "replaced": 1}
+    assert write_result == "Wrote main.py (4 bytes)."
+    assert read_result == "old"
+    assert edit_result == "Edited main.py (1 replacement)."
 
 
 def test_read_can_open_symlinked_sdk_docs(tmp_path) -> None:
@@ -112,8 +183,7 @@ def test_read_can_open_symlinked_sdk_docs(tmp_path) -> None:
         )
     )
 
-    assert result["path"] == "docs/sdk/common/20_core_types.md"
-    assert result["text"] == "L1: # Shared units and types"
+    assert result.startswith("# Shared units and types\n\n[Showing lines 1-1 of ")
 
 
 def test_build123d_docs_support_code_and_images(tmp_path) -> None:
@@ -135,10 +205,8 @@ def test_build123d_docs_support_code_and_images(tmp_path) -> None:
             },
         )
     )
-    assert page["path"] == "docs/sdk/build123d/tttt.md"
-    assert "ttt-23-t-24-curved_support.py" in page["text"]
-    assert snippet["path"] == "docs/sdk/build123d/assets/ttt/ttt-23-t-24-curved_support.py"
-    assert snippet["text"].startswith("L1: ")
+    assert "ttt-23-t-24-curved_support.py" in page
+    assert "[Showing lines 1-1 of " in snippet
 
     image = run(
         get("view_image").run(
@@ -146,8 +214,7 @@ def test_build123d_docs_support_code_and_images(tmp_path) -> None:
             {"path": "docs/sdk/build123d/assets/AngleIron.png"},
         )
     )
-    assert image.output["path"] == "docs/sdk/build123d/assets/AngleIron.png"
-    assert image.output["mime_type"] == "image/png"
+    assert image.text.startswith("docs/sdk/build123d/assets/AngleIron.png (")
     assert image.content_items[0]["type"] == "input_image"
 
 
@@ -163,11 +230,7 @@ def test_read_rejects_images_and_view_image_returns_typed_content(tmp_path) -> N
 
     result = run(get("view_image").run(ctx, {"path": "image.png"}))
 
-    assert result.output["path"] == "image.png"
-    assert result.output["mime_type"] == "image/png"
-    assert result.output["width"] == 1
-    assert result.output["height"] == 1
-    assert result.output["detail"] == "original"
+    assert result.text == "image.png (1x1 px, original detail)"
     image_url = result.content_items[0]["image_url"]
     assert image_url.startswith("data:image/png;base64,")
     assert base64.b64decode(image_url.split(",", 1)[1]) == image_bytes
@@ -183,9 +246,8 @@ def test_view_image_uses_packaged_webp_companion_for_svg(tmp_path) -> None:
         )
     )
 
-    assert result.output["path"] == "docs/sdk/build123d/assets/align.svg"
-    assert result.output["raster_path"] == "docs/sdk/build123d/assets/align.svg.webp"
-    assert result.output["mime_type"] == "image/webp"
+    assert result.text.startswith("docs/sdk/build123d/assets/align.svg (")
+    assert result.text.endswith(", shown from docs/sdk/build123d/assets/align.svg.webp)")
     assert result.content_items[0]["image_url"].startswith("data:image/webp;base64,")
 
 
@@ -197,7 +259,7 @@ def test_view_image_never_enlarges_or_exceeds_the_patch_limit(tmp_path) -> None:
 
     result = run(get("view_image").run(ctx, {"path": "near-limit.png"}))
 
-    output_size = (result.output["width"], result.output["height"])
+    output_size = shown_size(result.text)
     assert output_size[0] <= source_size[0]
     assert output_size[1] <= source_size[1]
     assert (
@@ -210,10 +272,15 @@ def test_view_image_never_enlarges_or_exceeds_the_patch_limit(tmp_path) -> None:
             {"path": "near-limit.png", "detail": "high"},
         )
     )
-    assert (
-        math.ceil(high.output["width"] / 32) * math.ceil(high.output["height"] / 32)
-        <= LIMITS["high"].max_patches
-    )
+    high_size = shown_size(high.text)
+    assert math.ceil(high_size[0] / 32) * math.ceil(high_size[1] / 32) <= LIMITS["high"].max_patches
+
+
+def shown_size(text: str) -> tuple[int, int]:
+    """The pixel size a view_image result reports."""
+    match = re.search(r"\((\d+)x(\d+) px", text)
+    assert match is not None
+    return int(match[1]), int(match[2])
 
 
 def test_prepare_image_rotates_converts_and_bounds_images(tmp_path) -> None:
@@ -262,7 +329,7 @@ def test_edit_replaces_unique_text(tmp_path) -> None:
         )
     )
 
-    assert result == {"path": "main.py", "replaced": 1}
+    assert result == "Edited main.py (1 replacement)."
     assert path.read_text(encoding="utf-8") == "new\n"
 
 
@@ -270,13 +337,41 @@ def test_edit_fails_when_text_is_not_unique(tmp_path) -> None:
     ctx = context(tmp_path)
     ctx.workspace.joinpath("main.py").write_text("x\nx\n", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="2 times"):
+    with pytest.raises(ValueError, match=r"matched 2 times \(L1, L2\)"):
         run(
             get("edit").run(
                 ctx,
                 {"path": "main.py", "edits": [{"old_text": "x", "new_text": "y"}]},
             )
         )
+
+
+def test_edit_points_at_the_closest_line_when_text_is_not_found(tmp_path) -> None:
+    ctx = context(tmp_path)
+    ctx.workspace.joinpath("main.py").write_text("a = 1\n    width = 0.25\n", encoding="utf-8")
+
+    with pytest.raises(ValueError) as near:
+        run(
+            get("edit").run(
+                ctx,
+                {"path": "main.py", "edits": [{"old_text": "width = 0.250", "new_text": "y"}]},
+            )
+        )
+    with pytest.raises(ValueError) as nowhere:
+        run(
+            get("edit").run(
+                ctx,
+                {"path": "main.py", "edits": [{"old_text": "zzzzzzzz", "new_text": "y"}]},
+            )
+        )
+
+    assert str(near.value) == (
+        "edits[0].old_text matched 0 times; the closest line is L2: '    width = 0.25'. "
+        "Copy the text exactly, including indentation"
+    )
+    assert str(nowhere.value) == (
+        "edits[0].old_text matched 0 times; read the file again and copy the text exactly"
+    )
 
 
 def test_edit_applies_disjoint_replacements_atomically(tmp_path) -> None:
@@ -297,7 +392,7 @@ def test_edit_applies_disjoint_replacements_atomically(tmp_path) -> None:
         )
     )
 
-    assert result == {"path": "main.py", "replaced": 2}
+    assert result == "Edited main.py (2 replacements)."
     assert path.read_text(encoding="utf-8") == "first\nmiddle\nlast\n"
 
 
@@ -363,7 +458,7 @@ def test_edit_accepts_the_legacy_single_replacement_shape(tmp_path) -> None:
 
     result = run(get("edit").run(ctx, {"path": "main.py", "old_text": "old", "new_text": "new"}))
 
-    assert result == {"path": "main.py", "replaced": 1}
+    assert result == "Edited main.py (1 replacement)."
     assert path.read_text(encoding="utf-8") == "new\n"
 
 
@@ -387,7 +482,7 @@ def test_write_creates_parent_dirs(tmp_path) -> None:
 
     result = run(get("write").run(ctx, {"path": "parts/main.py", "content": "x"}))
 
-    assert result == {"path": "parts/main.py", "bytes": 1}
+    assert result == "Wrote parts/main.py (1 bytes)."
     assert ctx.workspace.joinpath("parts", "main.py").read_text(encoding="utf-8") == "x"
 
 
@@ -471,12 +566,26 @@ def test_exec_command_reports_output_and_return_code(tmp_path) -> None:
 
     result = run(get("exec_command").run(ctx, {"command": "printf hi; exit 3"}))
 
-    assert result["stdout"] == "hi"
-    assert result["stderr"] == ""
-    assert result["returncode"] == 3
-    assert result["session_id"] is None
-    assert result["running"] is False
+    wall_time, state, label, output = result.split("\n")
+    assert re.fullmatch(r"Wall time: \d+\.\d{4} seconds", wall_time)
+    assert (state, label, output) == ("Process exited with code 3", "Output:", "hi")
+    assert ctx.exec_sessions.live_ids() == ()
     assert not ctx.run_dir.joinpath(".tmp").exists()
+
+
+def test_exec_command_reads_as_a_terminal_would(tmp_path) -> None:
+    ctx = context(tmp_path)
+    ctx.workspace.joinpath("boom.py").write_text("print('before')\nraise SystemExit(1/0)\n")
+
+    result = run(get("exec_command").run(ctx, {"command": '"$ARTICRAFT_PYTHON" boom.py'}))
+
+    # One stream in the order it was written, unbuffered, with workspace files named
+    # the way the other tools take them.
+    output = exec_output(result)
+    assert output.startswith("before\nTraceback (most recent call last):\n")
+    assert '  File "boom.py", line 2, in <module>' in output
+    assert str(tmp_path) not in output
+    assert "Process exited with code 1" in result
 
 
 def test_exec_command_does_not_receive_api_credentials(monkeypatch, tmp_path) -> None:
@@ -493,7 +602,7 @@ def test_exec_command_does_not_receive_api_credentials(monkeypatch, tmp_path) ->
 
     result = run(get("exec_command").run(ctx, {"command": command}))
 
-    assert json.loads(result["stdout"]) == {
+    assert json.loads(exec_output(result)) == {
         "OPENAI_API_KEY": None,
         "EXAMPLE_API_KEY": None,
         "VISIBLE_SETTING": "visible",
@@ -580,7 +689,7 @@ render_view(
         )
     )
 
-    assert result["returncode"] == 0, result
+    assert "Process exited with code 0" in result, result
     assert ctx.compile_result is None
     for name in ("selected.png", "section.png", "meridional.png", "motion.png"):
         image_path = ctx.workspace / "qa" / "previews" / name
@@ -603,7 +712,7 @@ def test_preview_output_invalidates_compile_freshness(tmp_path) -> None:
         )
     )
 
-    assert result["returncode"] == 0
+    assert "Process exited with code 0" in result
     assert not ctx.refresh_compile_freshness()
 
 
@@ -613,8 +722,8 @@ def test_exec_command_reports_timeout(tmp_path) -> None:
 
     result = run(get("exec_command").run(ctx, {"command": command, "timeout": 0.1}))
 
-    assert result["timed_out"] is True
-    assert result["running"] is False
+    assert "Process killed after the 0.1 second timeout" in result
+    assert ctx.exec_sessions.live_ids() == ()
 
 
 def test_exec_command_rejects_cwd_outside_run_dir(tmp_path) -> None:
@@ -628,20 +737,18 @@ def test_exec_command_returns_session_and_write_stdin_polls(tmp_path) -> None:
     ctx = context(tmp_path)
     command = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(.4); print(\"late\")'"
 
-    async def exercise() -> tuple[dict[str, object], dict[str, object]]:
+    async def exercise() -> tuple[str, str]:
         first = await get("exec_command").run(ctx, {"command": command, "yield_time_ms": 50})
-        second = await get("write_stdin").run(
-            ctx,
-            {"session_id": first["session_id"], "yield_time_ms": 1000},
-        )
-        return first, second
+        # An empty poll waits for the command, not for the short yield it was given:
+        # one poll finishes a running script instead of a turn per yield.
+        second = await get("write_stdin").run(ctx, {"session_id": 1, "yield_time_ms": 10})
+        return str(first), str(second)
 
     first, second = run(exercise())
 
-    assert first["running"] is True
-    assert first["session_id"] is not None
-    assert second["stdout"] == "late\n"
-    assert second["returncode"] == 0
+    assert "Process running with session ID 1\nOutput:\n" in first
+    assert second.endswith("Process exited with code 0\nOutput:\nlate\n")
+    assert wall_seconds(second) < 3.0
 
 
 def test_exec_command_rejects_a_second_live_session(tmp_path) -> None:
@@ -649,14 +756,20 @@ def test_exec_command_rejects_a_second_live_session(tmp_path) -> None:
     command = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(60)'"
 
     async def exercise() -> None:
-        first = await get("exec_command").run(ctx, {"command": command, "yield_time_ms": 10})
-        assert first["running"] is True
-        with pytest.raises(ValueError, match="already running"):
+        await get("exec_command").run(ctx, {"command": command, "yield_time_ms": 10})
+        # The refusal says how to move on: wait for the session or interrupt it.
+        with pytest.raises(ValueError, match=r"session 1 is still running.*\\u0003"):
             await get("exec_command").run(ctx, {"command": "printf second"})
-        await get("write_stdin").run(
+        interrupted = await get("write_stdin").run(
             ctx,
-            {"session_id": first["session_id"], "chars": "\x03", "yield_time_ms": 1000},
+            {"session_id": 1, "chars": "\x03", "yield_time_ms": 5000},
         )
+        # A command stopped by a signal exits the way a shell reports it: 128 + SIGINT.
+        assert "Process exited with code 130" in str(interrupted) or "code 1" in str(interrupted)
+        with pytest.raises(ValueError, match="session 1 has already exited"):
+            await get("write_stdin").run(ctx, {"session_id": 1})
+        with pytest.raises(ValueError, match="unknown session_id: 9"):
+            await get("write_stdin").run(ctx, {"session_id": 9})
 
     run(exercise())
 
@@ -665,18 +778,36 @@ def test_write_stdin_sends_input(tmp_path) -> None:
     ctx = context(tmp_path)
     command = f"{shlex.quote(sys.executable)} -c 'import sys; print(sys.stdin.readline().strip().upper())'"
 
-    async def exercise() -> tuple[dict[str, object], dict[str, object]]:
-        first = await get("exec_command").run(ctx, {"command": command, "yield_time_ms": 50})
+    async def exercise() -> str:
+        await get("exec_command").run(ctx, {"command": command, "yield_time_ms": 50})
         second = await get("write_stdin").run(
             ctx,
-            {"session_id": first["session_id"], "chars": "hello\n", "yield_time_ms": 1000},
+            {"session_id": 1, "chars": "hello\n", "yield_time_ms": 5000},
         )
-        return first, second
+        return str(second)
 
-    _first, second = run(exercise())
+    second = run(exercise())
 
-    assert second["stdout"] == "HELLO\n"
-    assert second["returncode"] == 0
+    assert second.endswith("Process exited with code 0\nOutput:\nHELLO\n")
+
+
+def test_write_stdin_ends_input_like_a_terminal(tmp_path) -> None:
+    ctx = context(tmp_path)
+
+    async def exercise() -> tuple[str, str]:
+        await get("exec_command").run(ctx, {"command": "cat; echo done", "yield_time_ms": 50})
+        # A write waits a moment for the reply, not for the command to end.
+        echoed = await get("write_stdin").run(ctx, {"session_id": 1, "chars": "hi\n"})
+        ended = await get("write_stdin").run(
+            ctx, {"session_id": 1, "chars": "\x04", "yield_time_ms": 5000}
+        )
+        return str(echoed), str(ended)
+
+    echoed, ended = run(exercise())
+
+    assert echoed.endswith("Process running with session ID 1\nOutput:\nhi\n")
+    assert wall_seconds(echoed) < 2.0
+    assert ended.endswith("Process exited with code 0\nOutput:\ndone\n")
 
 
 def test_exec_command_truncates_output_middle(tmp_path) -> None:
@@ -689,7 +820,11 @@ def test_exec_command_truncates_output_middle(tmp_path) -> None:
         )
     )
 
-    assert result["stdout"] == "012345…8 chars truncated…efghij"
+    # The start and the end survive, and the cut says how much went missing.
+    assert result.endswith(
+        "Warning: truncated output (original token count: 5)\n"
+        "Output:\n012345\n…2 tokens truncated…\nefghij"
+    )
 
 
 def test_exec_sessions_aclose_logs_cleanup_errors(caplog) -> None:
@@ -707,6 +842,17 @@ def test_exec_sessions_aclose_logs_cleanup_errors(caplog) -> None:
 
     assert sessions._sessions == {}
     assert "failed to close exec session 7 during run cleanup" in caplog.text
+
+
+def exec_output(result: object) -> str:
+    """What the command printed, without the lines that describe the process."""
+    return str(result).partition("\nOutput:\n")[2]
+
+
+def wall_seconds(result: str) -> float:
+    match = re.match(r"Wall time: ([\d.]+) seconds", result)
+    assert match is not None
+    return float(match[1])
 
 
 def _process_exists(pid: int) -> bool:
@@ -734,7 +880,7 @@ def test_exec_reaps_detached_descendants_after_exit(tmp_path) -> None:
         )
     )
 
-    pid = int(str(result["stdout"]).strip())
+    pid = int(exec_output(result).strip())
     deadline = time.monotonic() + 5
     while _process_exists(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -751,7 +897,7 @@ def test_exec_command_zero_output_budget_returns_only_a_truncation_marker(tmp_pa
         )
     )
 
-    assert result["stdout"] == "…5 chars truncated…"
+    assert exec_output(result) == "\n…2 tokens truncated…\n"
 
 
 def test_compile_tool_compiles_workspace(tmp_path) -> None:
@@ -781,12 +927,10 @@ def run_tests() -> TestReport:
 
     result = run(get("compile").run(ctx, {}))
 
-    assert result["status"] == "success"
-    assert set(result) == {"status", "compile_signals"}
-    assert result["compile_signals"].count("<compile_signals>") == 1
-    serialized = json.dumps(result)
-    assert "input_image" not in serialized
-    assert "data:image" not in serialized
+    # The agent reads one signals block and nothing else: no envelope, no images.
+    assert result.startswith("<compile_signals>\n<summary>\nstatus=success ")
+    assert result.endswith("</compile_signals>")
+    assert "data:image" not in result
     assert ctx.compile_result is not None
     assert ctx.compile_result["compile_report"]["status"] == "success"
     assert ctx.refresh_compile_freshness()
@@ -805,6 +949,6 @@ def test_cached_compile_success_resets_failure_streak(tmp_path) -> None:
 
     result = run(get("compile").run(ctx, {}))
 
-    assert result["status"] == "success"
+    assert "status=success" in result
     assert ctx.last_compile_failure_signature is None
     assert ctx.consecutive_compile_failures == 0

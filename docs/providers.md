@@ -8,9 +8,9 @@ Set the API key for the provider that you want to use:
 
 | Provider | API key | Default model | Reference images |
 | --- | --- | --- | --- |
-| OpenAI | `OPENAI_API_KEY` | `gpt-6-astra` | Yes |
-| Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-5` | Yes |
-| Gemini | `GEMINI_API_KEY` | `gemini-3.6-flash` | Yes |
+| OpenAI | `OPENAI_API_KEY` | `gpt-6.2-astra` | Yes |
+| Anthropic | `ANTHROPIC_API_KEY` | `claude-fable-5-2` | Yes |
+| Gemini | `GEMINI_API_KEY` | `gemini-4-carbon` | Yes |
 | OpenRouter | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | No |
 
 You can put the key in `.env` or set it for one command. Do not commit API keys.
@@ -24,48 +24,66 @@ ANTHROPIC_API_KEY=your_key_here uv run articraft \
 
 ## Select a model
 
-OpenAI defaults to GPT-6 Astra with `high` reasoning effort. Select GPT-6 Sol
-with `--model gpt-6-sol` or `ARTICRAFT_MODEL=gpt-6-sol`:
+Each default is the most capable model of its provider. Use `--model` or the provider's
+environment variable to select another model:
+
+| Provider | Models | Environment variable |
+| --- | --- | --- |
+| OpenAI | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` | `ARTICRAFT_MODEL` |
+| Anthropic | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | `ARTICRAFT_ANTHROPIC_MODEL` |
+| Gemini | `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash` | `ARTICRAFT_GEMINI_MODEL` |
 
 ```shell
-uv run articraft --model gpt-6-sol "a folding chair"
-```
-
-Both models use the Responses API over WebSockets. Articraft keeps a 272,000-token
-working context budget and a 128,000-token output limit. Astra supports `low`,
-`medium`, `high`, `xhigh`, and `max` reasoning effort. GPT-6 Sol also supports `none`.
-See OpenAI's [Astra model documentation](https://developers.openai.com/api/docs/models/gpt-6-astra)
-and [Sol model documentation](https://developers.openai.com/api/docs/models/gpt-6-sol).
-
-Cost estimates use OpenAI's [standard token prices](https://developers.openai.com/api/docs/pricing),
-including cached input and cache writes. GPT-5.6 Sol remains available with
-`--model gpt-5.6-sol`; the `gpt-5.6` alias still selects GPT-5.6 Sol.
-
-Select Claude Opus 5.5 with `--provider anthropic --model claude-opus-5-5`, or
-set `ARTICRAFT_PROVIDER=anthropic` and `ARTICRAFT_ANTHROPIC_MODEL=claude-opus-5-5`:
-
-```shell
+uv run articraft --model gpt-6.2-sol "a folding chair"
 uv run articraft --provider anthropic --model claude-opus-5-5 "a folding chair"
-```
-
-Opus 5.5 uses adaptive thinking by default. Articraft preserves its thinking blocks
-between tool calls and uses a 272,000-token working context budget with a
-128,000-token output limit. Cost estimates include its model-specific cache-read
-rate and both five-minute and one-hour cache writes. See Anthropic's
-[Opus 5.5 documentation](https://platform.claude.com/docs/en/models/opus-5-5/overview).
-
-Use `--model` to replace the default model:
-
-```shell
 GEMINI_API_KEY=your_key_here uv run articraft \
-  --provider gemini --model gemini-3.6-flash "a folding chair"
+  --provider gemini --model gemini-4-hydrogen "a folding chair"
 ```
+
+For these models, Articraft keeps a 272,000-token working context budget. It estimates cost
+from each provider's standard token prices, including cached input and cache writes. See the
+price pages of [OpenAI](https://developers.openai.com/api/docs/pricing),
+[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), and
+[Gemini](https://aistudio.google.com/docs/pricing).
+
+Two models have prices that depend on the request or the date:
+
+- `claude-haiku-5-5` costs more for a request whose prompt is longer than 100,000 tokens.
+- `gemini-3.8-flash` has introductory prices through December 31, 2026.
+
+The estimate follows both rules.
 
 Articraft passes an unknown model name to the selected provider. The provider returns an
 error if it does not accept the name.
 
 The live interface cannot estimate cost or context use for an unknown model. The run can
 still continue if the provider accepts the model.
+
+## Set the reasoning effort
+
+One setting controls how much the model reasons. Set it with `--effort` or
+`ARTICRAFT_REASONING_EFFORT`. The default is `high`. Articraft sends the value to the provider
+unchanged:
+
+| Provider | Request field | Accepted values |
+| --- | --- | --- |
+| OpenAI | `reasoning.effort` | `low`, `medium`, `high`, `xhigh`, `max`. `gpt-6.1-terra` and `gpt-6-luna` also accept `none`. |
+| Anthropic | `output_config.effort` | `low`, `medium`, `high`, `xhigh`, `max` |
+| Gemini | `generation_config.thinking_level` | `low`, `medium`, `high`. `gemini-4-neon` and `gemini-4-hydrogen` also accept `xhigh`. |
+
+`low`, `medium`, and `high` work with every listed model. The provider returns an error for a
+value that the model does not accept. OpenRouter does not use this setting.
+
+## Anthropic thinking and refusals
+
+Claude models think adaptively. Articraft sends their thinking blocks back unchanged between
+tool calls. A thinking block is valid only with the conversation that produced it. Thus, turns
+that stay in context after a compaction go back without their thinking blocks.
+
+Anthropic's safety classifiers can decline a request. Articraft asks the API to retry a
+declined request on the fallback model that Anthropic recommends. The cost estimate for such a
+turn still uses the prices of the selected model. If no fallback applies, the run stops and
+reports the refusal category.
 
 ## Use OpenRouter
 
@@ -98,7 +116,7 @@ Pass the same provider and model names to `generate()` or `generate_async()`:
 result = articraft.generate(
     "a folding chair",
     provider="anthropic",
-    model="claude-sonnet-5",
+    model="claude-sonnet-5-5",
 )
 ```
 

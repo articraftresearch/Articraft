@@ -10,12 +10,14 @@ The subprocess-level behavior lives in ``test_agent_tools.py`` and the opt-in
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import cast
 
 from articraft.agent.tools._exec import (
     MAX_OUTPUT_BYTES,
     ExecSession,
     OutputBuffer,
+    _fit,
 )
 
 HEAD_BUDGET = MAX_OUTPUT_BYTES // 2
@@ -31,15 +33,15 @@ def test_output_buffer_passes_small_output_through() -> None:
     buffer.append(b"hello ")
     buffer.append(b"world")
 
-    assert buffer.drain() == (b"hello world", 0)
+    assert buffer.drain() == (b"hello world", b"", 0)
 
 
 def test_output_buffer_drain_clears_state() -> None:
     buffer = OutputBuffer()
     buffer.append(b"x")
 
-    assert buffer.drain() == (b"x", 0)
-    assert buffer.drain() == (b"", 0)
+    assert buffer.drain() == (b"x", b"", 0)
+    assert buffer.drain() == (b"", b"", 0)
 
 
 def test_output_buffer_truncates_middle_keeping_head_and_tail() -> None:
@@ -47,11 +49,11 @@ def test_output_buffer_truncates_middle_keeping_head_and_tail() -> None:
     dropped = 5_000
     buffer.append(b"H" * HEAD_BUDGET + b"M" * dropped + b"T" * TAIL_BUDGET)
 
-    data, omitted = buffer.drain()
+    head, tail, omitted = buffer.drain()
 
     assert omitted == dropped
-    assert len(data) == MAX_OUTPUT_BYTES
-    assert data == b"H" * HEAD_BUDGET + b"T" * TAIL_BUDGET
+    assert len(head) + len(tail) == MAX_OUTPUT_BYTES
+    assert (head, tail) == (b"H" * HEAD_BUDGET, b"T" * TAIL_BUDGET)
 
 
 def test_output_buffer_rolls_tail_and_counts_dropped_bytes() -> None:
@@ -60,11 +62,28 @@ def test_output_buffer_rolls_tail_and_counts_dropped_bytes() -> None:
     buffer.append(b"A" * TAIL_BUDGET)  # fills the tail exactly
     buffer.append(b"B" * 100)  # pushes the 100 oldest tail bytes out
 
-    data, omitted = buffer.drain()
+    head, tail, omitted = buffer.drain()
 
     assert omitted == 100
-    assert len(data) == MAX_OUTPUT_BYTES
-    assert data == b"H" * HEAD_BUDGET + b"A" * (TAIL_BUDGET - 100) + b"B" * 100
+    assert len(head) + len(tail) == MAX_OUTPUT_BYTES
+    assert (head, tail) == (b"H" * HEAD_BUDGET, b"A" * (TAIL_BUDGET - 100) + b"B" * 100)
+
+
+def test_fit_counts_what_the_buffer_dropped_in_the_cut() -> None:
+    whole = _fit(b"start", b" end", 0, 10)
+    cut = _fit(b"H" * 100, b"T" * 100, 0, 10)
+    dropped = _fit(b"H" * 100, b"T" * 100, 4_000, 10)
+
+    assert whole == ("start end", "")
+    assert cut == (
+        "H" * 20 + "\n…40 tokens truncated…\n" + "T" * 20,
+        "Warning: truncated output (original token count: 50)",
+    )
+    # Bytes the buffer already let go are part of the original size.
+    assert dropped == (
+        "H" * 20 + "\n…1040 tokens truncated…\n" + "T" * 20,
+        "Warning: truncated output (original token count: 1050)",
+    )
 
 
 class _FakeStdin:
@@ -106,9 +125,7 @@ async def _dead_session() -> tuple[ExecSession, _FakeProc]:
     session = ExecSession(
         session_id=1,
         proc=cast(asyncio.subprocess.Process, proc),
-        stdout=OutputBuffer(),
-        stderr=OutputBuffer(),
-        output_event=asyncio.Event(),
+        workspace=Path.cwd(),
     )
 
     async def _wait() -> None:
@@ -151,14 +168,12 @@ def test_exec_session_aclose_is_idempotent() -> None:
 
 
 def test_reaper_completion_wakes_poll_after_streams_close() -> None:
-    async def exercise() -> dict[str, object]:
+    async def exercise() -> str:
         proc = _ControlledProc()
         session = ExecSession(
             session_id=1,
             proc=cast(asyncio.subprocess.Process, proc),
-            stdout=OutputBuffer(),
-            stderr=OutputBuffer(),
-            output_event=asyncio.Event(),
+            workspace=Path.cwd(),
         )
 
         async def close_stream() -> None:
@@ -173,7 +188,7 @@ def test_reaper_completion_wakes_poll_after_streams_close() -> None:
         await asyncio.gather(*stream_tasks)
 
         poll_task = asyncio.create_task(
-            session.poll(yield_time=10.0, timeout=None, max_output_chars=100)
+            session.poll(yield_time=10.0, timeout=None, max_output_tokens=100)
         )
         await asyncio.sleep(0)
         assert not poll_task.done()
@@ -184,5 +199,4 @@ def test_reaper_completion_wakes_poll_after_streams_close() -> None:
 
     result = run(exercise())
 
-    assert result["returncode"] == 0
-    assert result["running"] is False
+    assert "Process exited with code 0" in result

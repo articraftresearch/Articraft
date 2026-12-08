@@ -58,6 +58,26 @@ def test_compile_report_clean_success_uses_articraft_style_block() -> None:
     )
 
 
+def test_compile_report_shows_what_was_built_beside_what_was_found() -> None:
+    summary = "box: 1 rigid body, 0 joints, 0.2 x 0.2 x 0.1 m overall (x y z)"
+    report = build_compile_report(status="success", model_summary=summary)
+
+    assert report["signals_text"] == (
+        "<compile_signals>\n"
+        "<summary>\n"
+        "status=success failures=0 warnings=0 notes=0\n"
+        "Compile passed cleanly.\n"
+        "</summary>\n"
+        "\n"
+        "<model>\n"
+        f"{summary}\n"
+        "</model>\n"
+        "</compile_signals>"
+    )
+    # Re-rendering for a repeated failure keeps the model block.
+    assert "<model>" in render_compile_report(report)["signals_text"]
+
+
 def test_compile_report_lists_visual_evidence_paths() -> None:
     test_report = TestReport(
         passed=True,

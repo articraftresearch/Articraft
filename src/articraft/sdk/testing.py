@@ -33,6 +33,7 @@ from articraft.sdk.assembly import (
     JointAxis,
     JointDOF,
     PhysicsState,
+    ResolvedJoint,
     RigidBodyAssembly,
     _frame_matrix,
 )
@@ -457,6 +458,40 @@ class TestContext:
             raise ValidationError(f"unknown part: {part_name!r}")
         world = transform @ np.asarray([*local, 1.0], dtype=np.float64)
         return (float(world[0]), float(world[1]), float(world[2]))
+
+    def describe(self) -> str:
+        """Summarize the model in the current pose: its size, bodies, and joints.
+
+        Print it to check scale, placement, and joint axes without rendering a
+        view. The compiler adds the same text to every compile result.
+        """
+
+        resolved = self.model.resolve()
+        transforms = self._kernel().world_transforms(self._placement())
+        bounds = {body.name: self.part_world_bounds(body) for body in resolved.rigid_bodies}
+        # Rounded before subtracting, so the overall size agrees with the bounds below.
+        size = np.round(np.max([high for _, high in bounds.values()], axis=0), 4) - np.round(
+            np.min([low for low, _ in bounds.values()], axis=0), 4
+        )
+        width = max(len(name) for name in bounds)
+        lines = [
+            f"{resolved.name}: {_count(len(bounds), 'rigid body', 'rigid bodies')}, "
+            f"{_count(len(resolved.joints), 'joint', 'joints')}, "
+            f"{' x '.join(_meters(value) for value in size)} m overall (x y z)",
+            "rigid bodies (world bounds in m):",
+        ]
+        for body in resolved.rigid_bodies:
+            low, high = bounds[body.name]
+            extent = "  ".join(
+                f"{axis} {_meters(low[index])}..{_meters(high[index])}"
+                for index, axis in enumerate("xyz")
+            )
+            shapes = ", ".join(_capped(list(body.shapes), _DESCRIBED_SHAPES))
+            lines.append(f"  {body.name:<{width}}  {extent}  shapes: {shapes}")
+        if resolved.joints:
+            lines.append("joints (axes in world coordinates):")
+            lines += [f"  {_joint_summary(item, transforms)}" for item in resolved.joints]
+        return "\n".join(lines)
 
     def expect_coincident(
         self,
@@ -1681,6 +1716,61 @@ class TestContext:
 
     def _placement(self) -> dict[str, float] | PhysicsState:
         return self._state if self._state is not None else self._pose
+
+
+_DESCRIBED_SHAPES = 8
+
+
+def _capped(names: list[str], limit: int) -> list[str]:
+    return names if len(names) <= limit else [*names[:limit], f"+{len(names) - limit} more"]
+
+
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number} {one if number == 1 else many}"
+
+
+def _meters(value: float) -> str:
+    # A tenth of a millimetre is finer than tessellation, and rounding turns
+    # solver noise such as -1e-17 into a plain 0.
+    return f"{round(float(value), 4) + 0.0:g}"
+
+
+def _joint_summary(item: ResolvedJoint, transforms: Mapping[str, np.ndarray]) -> str:
+    """One line a reader can check against intent: where a joint is and how it moves."""
+
+    joint = item.joint
+    ends = " -> ".join(
+        "WORLD" if body is WORLD else cast(RigidBody, body).name
+        for body in (joint.body0, joint.body1)
+    )
+    frame = _frame_matrix(joint.frame0)
+    if joint.body0 is not WORLD:
+        frame = transforms[cast(RigidBody, joint.body0).name] @ frame
+    motions = []
+    for dof in joint.dofs:
+        axis = cast(JointAxis, dof.axis)
+        direction = _direction(frame[:3, axis.component])
+        if dof.limits is None:
+            span = "freely"
+        elif axis.is_rotational:
+            degrees = " to ".join(f"{math.degrees(limit):.0f}" for limit in dof.limits)
+            span = f"from {_meters(dof.limits[0])} to {_meters(dof.limits[1])} rad ({degrees} deg)"
+        else:
+            span = f"from {_meters(dof.limits[0])} to {_meters(dof.limits[1])} m"
+        verb = "turns about" if axis.is_rotational else "slides along"
+        motions.append(f"{verb} {direction} {span}")
+    origin = ", ".join(_meters(value) for value in frame[:3, 3])
+    closing = " (closes a loop)" if item.exclude_from_articulation else ""
+    return f"{joint.name}: {ends} at ({origin}), {'; '.join(motions) or 'fixed'}{closing}"
+
+
+def _direction(vector: np.ndarray) -> str:
+    """``+z`` for a world axis, the unit vector for anything oblique."""
+
+    for index, axis in enumerate("xyz"):
+        if abs(abs(float(vector[index])) - 1.0) < 1e-6:
+            return f"{'+' if vector[index] > 0 else '-'}{axis}"
+    return "(" + ", ".join(f"{float(value):.3f}" for value in vector) + ")"
 
 
 def _part_name(value: RigidBodyRef, *, field_name: str) -> str:

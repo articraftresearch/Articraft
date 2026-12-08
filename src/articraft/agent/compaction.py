@@ -32,7 +32,15 @@ class Compaction:
                 "inspected_images": self.inspected_images,
             },
         }
-        return [*messages[:STATIC_MESSAGE_COUNT], checkpoint, *self.recent_messages]
+        # Mark the turns kept from before the checkpoint: a provider that binds reasoning
+        # to the transcript that produced it replays these turns without it.
+        recent = [
+            {**message, "before_checkpoint": True}
+            if message.get("role") == "assistant"
+            else message
+            for message in self.recent_messages
+        ]
+        return [*messages[:STATIC_MESSAGE_COUNT], checkpoint, *recent]
 
     def record(self, summary: str, usage: dict[str, int]) -> dict[str, Any]:
         return {

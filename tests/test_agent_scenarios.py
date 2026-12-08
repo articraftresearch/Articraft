@@ -10,7 +10,6 @@ generation.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from harness import (
     GOOD_MAIN_PY,
@@ -91,20 +90,17 @@ def compile_workspace() -> Response:
     return calls(tool_call("compile"))
 
 
-def compile_signals_shown(tool_outputs: list[dict[str, Any]]) -> list[str]:
+def compile_signals_shown(tool_outputs: list[str]) -> list[str]:
     """The rendered <compile_signals> blocks the model was shown, in order."""
-    return [
-        output["result"]["compile_signals"]
-        for output in tool_outputs
-        if isinstance(output.get("result"), dict) and "compile_signals" in output["result"]
-    ]
+    return [output for output in tool_outputs if output.startswith("<compile_signals>")]
 
 
 def event_signal_codes(recorder: EventRecorder) -> list[str]:
     """Machine-readable signal codes from the full compile results in events."""
     codes: list[str] = []
     for finished in recorder.tool_finishes("compile"):
-        bundle = finished.payload["result"]["compile_report"]["signal_bundle"]
+        assert finished.compile_result is not None
+        bundle = finished.compile_result["compile_report"]["signal_bundle"]
         codes.extend(signal["code"] for signal in bundle["signals"])
     return codes
 

@@ -213,8 +213,60 @@ def test_the_graph_must_be_one_connected_whole() -> None:
     disconnected = RigidBodyAssembly("two_islands")
     add_box(disconnected, "left")
     add_box(disconnected, "right")
-    with pytest.raises(ValidationError, match="one connected joint graph"):
+    with pytest.raises(ValidationError, match="one connected joint graph") as error:
         disconnected.validate()
+    # The error names the stranded bodies and the two ways out.
+    assert "['right'] have no joint path to 'left'" in str(error.value)
+    assert "model.joint(...)" in str(error.value)
+
+
+def test_authored_values_print_as_what_they_are() -> None:
+    model = RigidBodyAssembly("lamp")
+    base = add_box(model, "base")
+    base.add(box(), name="post")
+    arm = add_box(model, "arm")
+    hinge = model.joint("shoulder", base.at(), arm.at(), dofs=JointDOF("ROT_Y", (-1.0, 1.0)))
+    mount = model.joint("mount", sdk.WORLD.at(), base.at())
+    tree = model.articulation("main", root=mount, joints=[mount, hinge])
+
+    assert list(base.shapes) == ["body", "post"]
+    assert base.shapes["post"] is base.shape("post")
+    assert repr(base) == "RigidBody('base', shapes=['body', 'post'])"
+    assert repr(hinge) == "Joint('shoulder', base -> arm, rotY[-1, 1])"
+    assert repr(mount) == "Joint('mount', WORLD -> base, fixed)"
+    assert repr(tree) == "Articulation('main', root=mount, joints=['mount', 'shoulder'])"
+    assert repr(model) == (
+        "RigidBodyAssembly('lamp', rigid_bodies=['base', 'arm'], joints=['shoulder', 'mount'])"
+    )
+
+
+def test_joint_arguments_accept_the_natural_spellings() -> None:
+    model = RigidBodyAssembly("spellings")
+    root = add_box(model, "root")
+    child = add_box(model, "child")
+
+    # One freedom needs no tuple, and an axis may be the enum, its value, or its name.
+    joint = model.joint("slide", root.at(), child.at(), dofs=JointDOF("transZ", (0.0, 0.1)))
+
+    assert joint.dofs == (JointDOF(JointAxis.TRANS_Z, (0.0, 0.1)),)
+    assert JointDOF("ROT_X").axis is JointAxis.ROT_X
+    assert joint.get_dof("TRANS_Z") is joint.dofs[0]
+    with pytest.raises(ValidationError, match=r"use one of \['transX', .* 'rotZ'\]"):
+        JointDOF("z")  # type: ignore[arg-type]
+
+
+def test_failed_lookups_name_what_exists() -> None:
+    model = RigidBodyAssembly("lookups")
+    root = add_box(model, "root")
+    child = add_box(model, "child")
+    model.joint("weld", root.at(), child.at())
+
+    with pytest.raises(ValidationError, match=r"this assembly has \['root', 'child'\]"):
+        model.get_rigid_body("lid")
+    with pytest.raises(ValidationError, match=r"this assembly has \['weld'\]"):
+        model.get_joint("hinge")
+    with pytest.raises(ValidationError, match=r"its shapes are \['body'\]"):
+        root.shape("shell")
 
 
 def test_a_second_joint_into_a_body_closes_a_loop() -> None:

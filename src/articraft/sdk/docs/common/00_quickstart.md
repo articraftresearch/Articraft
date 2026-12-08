@@ -30,6 +30,8 @@ def run_tests() -> TestReport:
 Give each shape a unique name within its body. A color contains RGB or RGBA values from zero
 through one.
 
+Print `ctx.describe()` to check sizes, placement, and joint axes as text.
+
 Make connected shapes overlap within one rigid body. For example, extend a leg into the table
 top by a few millimeters.
 

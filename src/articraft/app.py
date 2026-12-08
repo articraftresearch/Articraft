@@ -44,7 +44,7 @@ def generate(
     effort: str | None = typer.Option(
         None,
         "--effort",
-        help="OpenAI reasoning effort.",
+        help="Reasoning effort for OpenAI, Anthropic, and Gemini models.",
     ),
     compile_timeout: float | None = typer.Option(
         None,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -194,11 +195,15 @@ class RunRenderer:
                 self._names[call_id] = name
                 self._activity = name
                 self._print_tool_call(name, arguments)
-            case events.ToolFinished(
-                call_id=call_id, name=name, payload=payload, duration=duration
-            ):
+            case events.ToolFinished(call_id=call_id, name=name):
                 self._names.setdefault(call_id, name)
-                self._print_tool_result(name, payload, duration=duration)
+                self._print_tool_result(
+                    name,
+                    event.output,
+                    is_error=event.is_error,
+                    duration=event.duration,
+                    compile_result=event.compile_result,
+                )
             case events.ContextCompacted(tokens_before=tokens):
                 self._activity = "thinking"
                 self._print(
@@ -255,7 +260,9 @@ class RunRenderer:
             case _, "function_call_output":
                 call_id = str(row.get("call_id") or "")
                 name = self._names.get(call_id, "tool")
-                self._print_tool_result(name, _load_output(row.get("output")))
+                self._print_tool_result(
+                    name, _output_text(row.get("output")), is_error=bool(row.get("is_error"))
+                )
 
     # --------------------------------------------------------------- helpers --
     def _print(self, renderable: Any) -> None:
@@ -304,43 +311,41 @@ class RunRenderer:
     def _print_tool_result(
         self,
         name: str,
-        payload: dict[str, Any],
+        output: str,
         *,
+        is_error: bool = False,
         duration: float | None = None,
+        compile_result: dict[str, Any] | None = None,
     ) -> None:
-        if "error" in payload:
+        """Show one tool result from the text the model read."""
+        if is_error:
+            error = output.removeprefix("Error: ")
             if name == "compile":
-                self._print_compile("error", str(payload["error"]))
+                self._print_compile("error", error)
             else:
-                self._print(
-                    _indented(f"✗ {name} error: {_clip(str(payload['error']), 200)}", "red")
-                )
+                self._print(_indented(f"✗ {name} error: {_clip(error, 200)}", "red"))
             return
-        result = payload.get("result")
-        result = result if isinstance(result, dict) else {}
         match name:
-            case "write" | "edit":
-                detail = f"{result.get('bytes')} bytes" if "bytes" in result else "replaced"
-                self._print(_indented(f"✓ {result.get('path', '')} ({detail})", "green"))
-            case "read" | "view_image":
-                self._print(_indented(f"✓ {result.get('path', '')}", "green"))
             case "compile":
+                result = compile_result or {}
+                status = "success" if "status=success" in output else "error"
                 self._print_compile(
-                    str(result.get("status") or ""),
+                    str(result.get("status") or status),
                     str(result.get("error") or ""),
                     traceback_text=str(result.get("traceback") or ""),
                     stderr=str(result.get("stderr") or ""),
                     duration=duration,
                 )
-                self._print_compile_signals(
-                    result.get("compile_report") or result.get("compile_signals")
-                )
+                self._print_compile_signals(output)
             case "exec_command" | "write_stdin":
-                self._print(_indented(self._exec_summary(result), self._exec_style(result)))
-                self._print_output(result.get("stdout"))
-                self._print_output(result.get("stderr"))
+                header, _, body = output.partition("\nOutput:\n")
+                summary, style = _exec_summary(header)
+                self._print(_indented(summary, style))
+                self._print_output(body)
+            case "read" | "grep":
+                self._print(_indented(f"✓ {name} ({len(output.splitlines())} lines)", "green"))
             case _:
-                self._print(_indented(f"✓ {name}", "green"))
+                self._print(_indented(f"✓ {_clip(output, 120)}", "green"))
 
     def _print_compile(
         self,
@@ -365,13 +370,7 @@ class RunRenderer:
             self._print(_indented("stderr", "bold red", depth=6))
             self._print(_indented_block(stderr, "red", depth=8))
 
-    def _print_compile_signals(self, compile_report: Any) -> None:
-        if isinstance(compile_report, dict):
-            signals_text = str(compile_report.get("signals_text") or "")
-        elif isinstance(compile_report, str):
-            signals_text = compile_report
-        else:
-            return
+    def _print_compile_signals(self, signals_text: str) -> None:
         lines = _compile_signal_lines(signals_text)
         if not lines:
             return
@@ -389,22 +388,6 @@ class RunRenderer:
             self._print(_indented(_clip(line, 120), "dim", depth=6))
         if len(lines) > len(clipped):
             self._print(_indented("… (truncated)", "dim", depth=6))
-
-    @staticmethod
-    def _exec_summary(result: dict[str, Any]) -> str:
-        if result.get("timed_out"):
-            return "✗ exec timed out"
-        if result.get("running") or result.get("returncode") is None:
-            return f"▷ exec running (session {result.get('session_id')})"
-        wall = result.get("wall_time_seconds")
-        suffix = f" ({wall}s)" if wall is not None else ""
-        return f"✓ exec rc={result.get('returncode')}{suffix}"
-
-    @staticmethod
-    def _exec_style(result: dict[str, Any]) -> str:
-        if result.get("timed_out") or result.get("returncode") not in (0, None):
-            return "red"
-        return "green" if result.get("returncode") == 0 else "yellow"
 
     def _elapsed(self) -> float:
         return 0.0 if self._started is None else time.monotonic() - self._started
@@ -481,12 +464,25 @@ def _args_summary(name: str, arguments: str) -> str:
     return _clip(", ".join(f"{key}={value}" for key, value in args.items()), 60)
 
 
-def _load_output(output: Any) -> dict[str, Any]:
-    try:
-        payload = json.loads(output or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+def _output_text(output: Any) -> str:
+    """The text of a logged tool result."""
+    if isinstance(output, list):
+        return "\n".join(str(item.get("text") or "") for item in output if isinstance(item, dict))
+    return str(output or "")
+
+
+def _exec_summary(header: str) -> tuple[str, str]:
+    """One line and a style for an exec result, read from the lines above its output."""
+    if running := re.search(r"running with session ID (\d+)", header):
+        return f"▷ exec running (session {running[1]})", "yellow"
+    if "killed after" in header:
+        return "✗ exec timed out", "red"
+    code = re.search(r"exited with code (-?\d+)", header)
+    wall = re.search(r"Wall time: ([\d.]+)", header)
+    suffix = f" ({float(wall[1]):.1f}s)" if wall else ""
+    return f"✓ exec rc={code[1] if code else '?'}{suffix}", "green" if code and code[
+        1
+    ] == "0" else "red"
 
 
 def _format_cost(cost: float) -> str:

@@ -347,6 +347,24 @@ into the current world pose.
 
 These methods read the current pose and do not record a check.
 
+### `describe() -> str`
+
+Returns a short text summary of the model in the current pose. It lists the overall size, the
+world bounds and shapes of each body, and each joint.
+
+A joint line gives the world position, the motion axis in world coordinates, and the range.
+Rotation ranges appear in radians and degrees.
+
+```python
+ctx = TestContext(object_model)
+print(ctx.describe())
+with ctx.pose(lid_hinge=1.2):
+    print(ctx.describe())
+```
+
+Use it to check scale, placement, and hinge direction before you render a view. Every compile
+result includes the same summary for the rest pose.
+
 ### `part_world_position(part) -> Vec3`
 
 Returns the part origin in world coordinates. This is the articulation frame position, not the

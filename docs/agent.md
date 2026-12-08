@@ -38,15 +38,19 @@ API.
 
 The model has these local tools:
 
-- `read` reads workspace files and the SDK reference.
+- `read` reads workspace files and the SDK reference, and lists a directory.
+- `grep` searches the workspace and the SDK reference for a pattern.
 - `view_image` opens workspace images and SDK reference figures.
 - `edit` and `write` change workspace files.
 - `exec_command` and `write_stdin` run short local inspections.
 - `compile` builds, checks, and exports the current object.
 
-Independent read operations can run at the same time. File changes, shell commands, and compile
-operations run in sequence. Tool paths stay in the run workspace. Read operations can also use
-the packaged SDK documents.
+Each tool returns plain text that the model reads as it is. A failed call returns a line that
+starts with `Error:` and is marked as an error for providers that have such a mark.
+
+Independent read and search operations can run at the same time. File changes, shell commands,
+and compile operations run in sequence. Tool paths stay in the run workspace. Read and search
+operations can also use the packaged SDK documents.
 
 ## Compile contract
 
@@ -64,8 +68,9 @@ def run_tests() -> TestReport: ...
 ```
 
 The worker loads `main.py`. It runs the authored tests and the compiler tests. It then exports the
-USDZ file. The worker returns a short set of compile signals to the model. The command line
-interface and the run files contain the full result.
+USDZ file. The worker returns a short set of compile signals to the model. The signals include
+a summary of the model: its size, the world bounds of each body, and each joint axis and range.
+The command line interface and the run files contain the full result.
 
 The agent saves a digest after each successful compile. A workspace change makes that compile
 old. Thus, the agent cannot publish an old USDZ file after a new edit fails.

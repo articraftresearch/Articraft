@@ -32,17 +32,15 @@ class _ModelSpec:
     cache_write_price: float | None = None
 
 
-# Prices are USD per million tokens: input, cached input, output, cache write.
+# Prices are USD per million tokens: input, cached input, output, 30-minute cache write.
 # https://developers.openai.com/api/docs/pricing
 _MODELS = {
-    "gpt-6-astra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 10.0, 1.0, 50.0, 12.5),
-    "gpt-6-sol": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 2.0, 0.2, 10.0, 2.5),
-    "gpt-5.6-sol": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 4.0, 0.4, 20.0, 5.0),
-    "gpt-5.6-terra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 2.0, 0.2, 12.0, 2.5),
-    "gpt-5.6-luna": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 0.2, 0.02, 1.2, 0.25),
+    "gpt-6.2-astra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 8.0, 0.4, 40.0, 10.0),
+    "gpt-6.2-sol": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 2.0, 0.1, 10.0, 2.5),
+    "gpt-6.1-terra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 1.0, 0.05, 5.0, 1.25),
+    "gpt-6-luna": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 0.1, 0.01, 0.5, 0.125),
 }
-_MODEL_ALIASES = {"gpt-5.6": "gpt-5.6-sol"}
-KNOWN_MODELS = tuple(sorted((*_MODELS, *_MODEL_ALIASES)))
+KNOWN_MODELS = tuple(sorted(_MODELS))
 
 
 class OpenAIModel:
@@ -109,7 +107,7 @@ class OpenAIModel:
         """Create a plain checkpoint without extending the active response chain."""
 
         input_items = [
-            _input_message(message, self.config.openai_model)
+            _input_message(message)
             for message in messages
             if "type" not in message and message["role"] != "system"
         ]
@@ -146,7 +144,7 @@ class OpenAIModel:
         request: dict[str, Any] = {
             "model": self.config.openai_model,
             "input": input_items,
-            "reasoning": {"effort": self.config.openai_reasoning_effort},
+            "reasoning": {"effort": self.config.reasoning_effort},
             "include": ["reasoning.encrypted_content"],
             "max_output_tokens": _MAX_OUTPUT_TOKENS,
             "store": False,
@@ -243,16 +241,17 @@ class OpenAIModel:
         new_items: list[dict[str, Any]] = []
         for message in messages[self._last_message_count :]:
             if "type" in message:
-                new_items.append(_normalize_image_details(message, self.config.openai_model))
+                # `is_error` is our own mark. This API reads a failure from the text.
+                new_items.append({k: v for k, v in message.items() if k != "is_error"})
                 continue
             if message["role"] == "system":
                 continue
             if self._previous_response_id is not None and message["role"] == "assistant":
                 continue
             if message["role"] == "assistant":
-                new_items.extend(_input_assistant_items(message, self.config.openai_model))
+                new_items.extend(_input_assistant_items(message))
             else:
-                new_items.append(_input_message(message, self.config.openai_model))
+                new_items.append(_input_message(message))
         return new_items
 
 
@@ -355,20 +354,17 @@ def _instructions(messages: list[dict[str, Any]]) -> str:
     )
 
 
-def _input_message(message: dict[str, Any], model: str) -> dict[str, Any]:
+def _input_message(message: dict[str, Any]) -> dict[str, Any]:
     content = message["content"]
     if not isinstance(content, str | list):
         raise TypeError("OpenAIModel message content must be a string or list")
-    return {
-        "role": message["role"],
-        "content": _normalize_image_details(content, model),
-    }
+    return {"role": message["role"], "content": content}
 
 
-def _input_assistant_items(message: dict[str, Any], model: str) -> list[dict[str, Any]]:
+def _input_assistant_items(message: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     if message.get("content"):
-        items.append(_input_message(message, model))
+        items.append(_input_message(message))
     for call in message.get("tool_calls") or []:
         if not isinstance(call, dict):
             continue
@@ -386,27 +382,6 @@ def _input_assistant_items(message: dict[str, Any], model: str) -> list[dict[str
             }
         )
     return items
-
-
-def _normalize_image_details(value: Any, model: str) -> Any:
-    if isinstance(value, list):
-        return [_normalize_image_details(item, model) for item in value]
-    if not isinstance(value, dict):
-        return value
-    item = {key: _normalize_image_details(child, model) for key, child in value.items()}
-    if (
-        item.get("type") == "input_image"
-        and item.get("detail") == "original"
-        and _is_compact_model(model)
-    ):
-        item["detail"] = "high"
-    return item
-
-
-def _is_compact_model(model: str) -> bool:
-    return any(
-        model == name or model.startswith(f"{name}-") for name in ("gpt-5.4-mini", "gpt-5.4-nano")
-    )
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -468,7 +443,7 @@ def _response_has_reasoning(response: dict[str, Any]) -> bool:
 
 
 def _response_cost(response: dict[str, Any]) -> float:
-    spec = _model_spec(str(response.get("model") or ""))
+    spec = _MODELS.get(str(response.get("model") or ""))
     usage = _response_token_usage(response)
     if not usage or spec is None:
         return 0.0
@@ -510,13 +485,8 @@ def _response_token_usage(response: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def _model_spec(model: str) -> _ModelSpec | None:
-    model = _MODEL_ALIASES.get(model, model)
-    return _MODELS.get(model)
-
-
 def context_window_tokens_for(model: str) -> int | None:
-    spec = _model_spec(model)
+    spec = _MODELS.get(model)
     return spec.context_window_tokens if spec is not None else None
 
 

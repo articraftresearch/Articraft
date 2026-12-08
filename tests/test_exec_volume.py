@@ -37,7 +37,7 @@ def _context(tmp_path) -> ToolContext:
 
 async def _exec(ctx: ToolContext, index: int) -> tuple[int, str]:
     result = await get("exec_command").run(ctx, {"command": f"printf vol-{index}", "login": False})
-    return index, str(result["stdout"])
+    return index, str(result).partition("\nOutput:\n")[2]
 
 
 @pytest.mark.volume

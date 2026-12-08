@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
 from types import SimpleNamespace
 from typing import Any
 
 import anthropic
 import pytest
+from anthropic.types.beta import BetaFallbackBlock
 
 from articraft.agent.provider.anthropic import (
     AnthropicModel,
@@ -142,19 +142,17 @@ def add_tool_results(
 
 
 @pytest.mark.parametrize(
-    ("model_name", "pricing_date", "expected_cost"),
+    ("model_name", "expected_cost"),
     [
-        ("claude-sonnet-5", date(2026, 8, 31), 0.00246),
-        ("claude-sonnet-5", date(2026, 9, 1), 0.00369),
-        ("claude-opus-5-5", date(2026, 9, 22), 0.00491),
+        ("claude-fable-5-2", 0.00981),
+        ("claude-opus-5-5", 0.00491),
+        ("claude-sonnet-5-5", 0.002455),
+        ("claude-haiku-5-5", 0.000123),
     ],
 )
 def test_anthropic_model_sends_messages_tools_and_returns_text_and_cost(
-    monkeypatch: pytest.MonkeyPatch, model_name: str, pricing_date: date, expected_cost: float
+    model_name: str, expected_cost: float
 ) -> None:
-    monkeypatch.setattr(
-        "articraft.agent.provider.anthropic.date", SimpleNamespace(today=lambda: pricing_date)
-    )
     model, client = anthropic_model(
         [
             text_response(
@@ -208,6 +206,9 @@ def test_anthropic_model_sends_messages_tools_and_returns_text_and_cost(
     assert request["model"] == model_name
     assert request["max_tokens"] == 128_000
     assert request["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert request["output_config"] == {"effort": "high"}
+    assert request["betas"] == ["server-side-fallback-2026-07-01"]
+    assert request["fallbacks"] == "default"
     assert request["system"] == "write clean code"
     assert request["messages"] == [{"role": "user", "content": "build a hinge"}]
     assert request["tools"] == [
@@ -235,7 +236,7 @@ def test_anthropic_model_records_real_sdk_blocks_without_null_fields() -> None:
     assert result["provider_content"] == [{"type": "text", "text": "done"}]
 
 
-@pytest.mark.parametrize("model_name", ["claude-sonnet-5", "claude-opus-5-5"])
+@pytest.mark.parametrize("model_name", ["claude-fable-5-2", "claude-opus-5-5"])
 def test_anthropic_model_preserves_all_thinking_across_tool_rounds(model_name: str) -> None:
     first_content = [
         {
@@ -379,7 +380,7 @@ def test_anthropic_compaction_becomes_plain_replayable_checkpoint() -> None:
 
     replay = client.messages.requests[1]
     assert replay["messages"] == [{"role": "user", "content": "checkpoint"}]
-    assert "betas" not in replay
+    assert replay["betas"] == ["server-side-fallback-2026-07-01"]
     assert "context_management" not in replay
 
 
@@ -549,20 +550,21 @@ def test_anthropic_model_marks_tool_errors() -> None:
     )
     messages: list[dict[str, Any]] = [{"role": "user", "content": "build"}]
     first = run(model.query(messages, tools=[]))
-    add_tool_results(messages, first, ("call_write", '{"error": "write failed"}'))
+    add_tool_results(messages, first, ("call_write", "Error: write failed"))
+    messages[-1]["is_error"] = True
     run(model.query(messages, tools=[]))
 
     assert client.messages.requests[1]["messages"][-1]["content"][0] == {
         "type": "tool_result",
         "tool_use_id": "call_write",
-        "content": '{"error": "write failed"}',
+        "content": "Error: write failed",
         "is_error": True,
     }
 
 
 @pytest.mark.parametrize(
     ("model_name", "expected_cost"),
-    [("claude-opus-5", 0.0066375), ("claude-opus-5-5", 0.005305)],
+    [("claude-fable-5-2", 0.010605), ("claude-opus-5-5", 0.005305)],
 )
 def test_anthropic_model_prices_mixed_cache_durations(
     model_name: str, expected_cost: float
@@ -647,23 +649,90 @@ def test_anthropic_model_aggregates_native_compaction_iterations() -> None:
     }
 
 
-def test_anthropic_model_returns_sonnet_standard_cost_after_price_change() -> None:
-    usage = {
-        "input_tokens": 1_000,
-        "output_tokens": 20,
-        "cache_creation_input_tokens": 100,
-        "cache_read_input_tokens": 50,
+def test_anthropic_haiku_changes_rate_card_past_100k_prompt_tokens() -> None:
+    usage = {"input_tokens": 90_000, "cache_read_input_tokens": 10_000, "output_tokens": 1_000}
+
+    assert _response_cost("claude-haiku-5-5", usage) == 0.0096
+    # Cache reads count toward the prompt length, and the whole request moves to the higher card.
+    assert _response_cost("claude-haiku-5-5", {**usage, "input_tokens": 90_001}) == 0.0480005
+    assert _response_cost("claude-sonnet-5-5", {**usage, "input_tokens": 90_001}) == 0.191002
+
+
+def test_anthropic_refusal_names_the_category() -> None:
+    refusal = SimpleNamespace(
+        content=[],
+        stop_reason="refusal",
+        stop_details=SimpleNamespace(category="cyber", explanation="Blocked by policy."),
+    )
+    model, _client = anthropic_model([refusal, SimpleNamespace(content=[], stop_reason="refusal")])
+
+    with pytest.raises(ModelError, match=r"declined the request \(category: cyber\): Blocked"):
+        run(model.query([{"role": "user", "content": "build"}]))
+    with pytest.raises(ModelError, match=r"declined the request \(category: unspecified\)$"):
+        run(model.query([{"role": "user", "content": "build"}]))
+
+
+def test_anthropic_replays_a_fallback_block_under_its_wire_names() -> None:
+    fallback = BetaFallbackBlock.model_validate(
+        {
+            "type": "fallback",
+            "from": {"model": "claude-fable-5-2"},
+            "to": {"model": "claude-opus-5"},
+            "trigger": {"type": "refusal", "category": "bio"},
+        }
+    )
+    model, _client = anthropic_model(
+        [SimpleNamespace(content=[fallback, {"type": "text", "text": "done"}])]
+    )
+
+    result = run(model.query([{"role": "user", "content": "build"}]))
+
+    assert result["provider_content"][0] == {
+        "type": "fallback",
+        "from": {"model": "claude-fable-5-2"},
+        "to": {"model": "claude-opus-5"},
+        "trigger": {"type": "refusal", "category": "bio"},
     }
 
-    assert _response_cost("claude-sonnet-5", usage, today=date(2026, 8, 31)) == 0.00246
-    assert _response_cost("claude-sonnet-5", usage, today=date(2026, 9, 1)) == 0.00369
 
+def test_anthropic_drops_thinking_from_turns_kept_across_a_checkpoint() -> None:
+    thinking = {"type": "thinking", "thinking": "", "signature": "bound-to-the-old-transcript"}
+    call = {"type": "tool_use", "id": "call_read", "name": "read", "input": {"path": "main.py"}}
+    model, client = anthropic_model([text_response("done")])
 
-@pytest.mark.parametrize("model_name", ["claude-fable-5", "claude-mythos-5"])
-def test_anthropic_model_prices_latest_high_end_models(model_name: str) -> None:
-    usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
+    run(
+        model.query(
+            [
+                {"role": "user", "content": "checkpoint"},
+                {"role": "assistant", "provider_content": [thinking], "before_checkpoint": True},
+                {"role": "user", "content": "continue"},
+                {
+                    "role": "assistant",
+                    "provider_content": [thinking, call],
+                    "before_checkpoint": True,
+                },
+                {"type": "function_call_output", "call_id": "call_read", "output": "contents"},
+                {
+                    "role": "assistant",
+                    "provider_content": [thinking, {"type": "text", "text": "ok"}],
+                },
+                {"role": "user", "content": "go on"},
+            ]
+        )
+    )
 
-    assert _response_cost(model_name, usage) == 60.0
+    # The thinking-only turn has nothing left to send. Thinking made after the checkpoint stays.
+    assert client.messages.requests[0]["messages"] == [
+        {"role": "user", "content": "checkpoint"},
+        {"role": "user", "content": "continue"},
+        {"role": "assistant", "content": [call]},
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call_read", "content": "contents"}],
+        },
+        {"role": "assistant", "content": [thinking, {"type": "text", "text": "ok"}]},
+        {"role": "user", "content": "go on"},
+    ]
 
 
 def test_anthropic_model_passes_unrecognized_model_to_provider() -> None:
@@ -683,11 +752,11 @@ def test_anthropic_model_exposes_conservative_context_window() -> None:
     model, _client = anthropic_model([text_response("done")])
 
     assert model.context_window_tokens == 272_000
-    assert context_window_tokens_for("claude-fable-5") == 272_000
-    assert context_window_tokens_for("claude-mythos-5") == 272_000
-    assert context_window_tokens_for("claude-sonnet-5") == 272_000
-    assert context_window_tokens_for("claude-opus-5") == 272_000
+    assert context_window_tokens_for("claude-fable-5-2") == 272_000
     assert context_window_tokens_for("claude-opus-5-5") == 272_000
+    assert context_window_tokens_for("claude-sonnet-5-5") == 272_000
+    assert context_window_tokens_for("claude-haiku-5-5") == 272_000
+    assert context_window_tokens_for("claude-sonnet-5") is None
     assert context_window_tokens_for("claude-haiku-4-5") is None
 
 
@@ -738,7 +807,7 @@ def test_anthropic_model_loads_dotenv_key(tmp_path, monkeypatch) -> None:
             [
                 "ARTICRAFT_PROVIDER=anthropic",
                 "ANTHROPIC_API_KEY=anthropic-test",
-                "ARTICRAFT_ANTHROPIC_MODEL=claude-opus-5",
+                "ARTICRAFT_ANTHROPIC_MODEL=claude-opus-5-5",
             ]
         )
     )
@@ -746,5 +815,5 @@ def test_anthropic_model_loads_dotenv_key(tmp_path, monkeypatch) -> None:
     settings = get_settings()
 
     assert settings.provider == "anthropic"
-    assert settings.anthropic_model == "claude-opus-5"
+    assert settings.anthropic_model == "claude-opus-5-5"
     assert anthropic_api_key_value(settings) == "anthropic-test"

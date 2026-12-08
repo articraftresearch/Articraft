@@ -30,18 +30,18 @@ def test_renderer_primary_status_style_is_white() -> None:
 def test_renderer_streams_transcript() -> None:
     renderer, console = _renderer()
     sequence = [
-        events.RunStarted("run-x", "gpt-5.6", "a box", "high"),
+        events.RunStarted("run-x", "gpt-6.2-sol", "a box", "high"),
         events.TurnStarted(1),
         events.AssistantMessage(1, "I'll write the file.", [{"id": "c1", "name": "write"}]),
         events.ToolStarted("c1", "write", '{"path": "main.py"}'),
-        events.ToolFinished("c1", "write", {"result": {"path": "main.py", "bytes": 412}}, 0.01),
+        events.ToolFinished("c1", "write", "Wrote main.py (412 bytes).", duration=0.01),
     ]
     for event in sequence:
         renderer.handle(event)
 
     out = _text(console)
     assert "run-x" in out
-    assert "gpt-5.6" in out
+    assert "gpt-6.2-sol" in out
     assert "reasoning high" in out
     assert "I'll write the file." in out
     assert "write(main.py)" in out
@@ -54,11 +54,16 @@ def test_renderer_shows_compile_and_errors() -> None:
         events.ToolFinished(
             "c1",
             "compile",
-            {"result": {"status": "error", "error": "NameError: foo", "stderr": "Traceback\nboom"}},
-            0.1,
+            "<compile_signals>\nstatus=failure\n</compile_signals>",
+            duration=0.1,
+            compile_result={
+                "status": "error",
+                "error": "NameError: foo",
+                "stderr": "Traceback\nboom",
+            },
         )
     )
-    renderer.handle(events.ToolFinished("c2", "read", {"error": "file not found"}, 0.0))
+    renderer.handle(events.ToolFinished("c2", "read", "Error: file not found", is_error=True))
 
     out = _text(console)
     assert "compile error" in out
@@ -74,8 +79,8 @@ def test_renderer_shows_compile_duration() -> None:
         events.ToolFinished(
             "c1",
             "compile",
-            {"result": {"status": "success"}},
-            12.34,
+            "<compile_signals>\nstatus=success\n</compile_signals>",
+            duration=12.34,
         )
     )
 
@@ -93,15 +98,14 @@ def test_renderer_shows_full_compile_traceback_without_truncation() -> None:
         events.ToolFinished(
             "c1",
             "compile",
-            {
-                "result": {
-                    "status": "error",
-                    "error": "ValueError: bad loft",
-                    "traceback": traceback_text,
-                    "stderr": "compiler warning on stderr",
-                }
+            "",
+            duration=0.1,
+            compile_result={
+                "status": "error",
+                "error": "ValueError: bad loft",
+                "traceback": traceback_text,
+                "stderr": "compiler warning on stderr",
             },
-            0.1,
         )
     )
 
@@ -116,7 +120,7 @@ def test_renderer_shows_full_compile_traceback_without_truncation() -> None:
 def test_renderer_shows_token_usage_bar() -> None:
     renderer, console = _renderer()
 
-    renderer.handle(events.RunStarted("run-x", "gpt-5.4-mini", "a box", "high", 400_000))
+    renderer.handle(events.RunStarted("run-x", "gpt-test", "a box", "high", 400_000))
     renderer.handle(events.TurnStarted(1))
     renderer.handle(
         events.AssistantMessage(
@@ -138,9 +142,7 @@ def test_renderer_shows_token_usage_bar() -> None:
     assert "(0.3%)" in out
 
 
-@pytest.mark.parametrize(
-    "model_name", ["gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "claude-opus-5-5"]
-)
+@pytest.mark.parametrize("model_name", ["gpt-6.2-astra", "claude-fable-5-2", "gemini-4-carbon"])
 def test_renderer_uses_provider_context_window(model_name: str) -> None:
     renderer, console = _renderer()
 
@@ -206,14 +208,9 @@ def test_renderer_shows_full_compile_signals_without_protocol_tags_or_truncation
         events.ToolFinished(
             "c1",
             "compile",
-            {
-                "result": {
-                    "status": "error",
-                    "error": "SDK tests failed",
-                    "compile_report": {"signals_text": signals_text},
-                }
-            },
-            0.1,
+            signals_text,
+            duration=0.1,
+            compile_result={"status": "error", "error": "SDK tests failed"},
         )
     )
 
@@ -234,15 +231,8 @@ def test_renderer_truncates_long_output() -> None:
         events.ToolFinished(
             "c1",
             "exec_command",
-            {
-                "result": {
-                    "returncode": 0,
-                    "running": False,
-                    "wall_time_seconds": 0.2,
-                    "stdout": stdout,
-                }
-            },
-            0.2,
+            f"Wall time: 0.2000 seconds\nProcess exited with code 0\nOutput:\n{stdout}",
+            duration=0.2,
         )
     )
 
@@ -319,7 +309,7 @@ def test_replay_rows_resolve_tool_names() -> None:
         {
             "type": "function_call_output",
             "call_id": "c1",
-            "output": json.dumps({"result": {"path": "main.py", "bytes": 120}}),
+            "output": "Wrote main.py (120 bytes).",
         },
         {"role": "compiler", "status": "success", "error": ""},
     ]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,7 +10,11 @@ import pytest
 from google.genai import interactions
 from pydantic import TypeAdapter
 
-from articraft.agent.provider.gemini import GeminiModel, context_window_tokens_for
+from articraft.agent.provider.gemini import (
+    GeminiModel,
+    _response_cost,
+    context_window_tokens_for,
+)
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_GEMINI_MODEL, Settings, get_settings
 
@@ -150,7 +155,7 @@ def test_gemini_model_sends_messages_tools_and_returns_usage() -> None:
 
     assert result["text"] == "result"
     assert result["tool_calls"] == []
-    assert result["cost"] == 0.00174
+    assert result["cost"] == 0.00462
     assert result["token_usage"] == {
         "input_tokens": 1_000,
         "cached_input_tokens": 100,
@@ -159,7 +164,8 @@ def test_gemini_model_sends_messages_tools_and_returns_usage() -> None:
         "total_tokens": 1_050,
     }
     request = client.interactions.requests[0]
-    assert request["model"] == "gemini-3.6-flash"
+    assert request["model"] == "gemini-4-carbon"
+    assert request["generation_config"] == {"thinking_level": "high"}
     assert request["input"] == [
         {
             "type": "user_input",
@@ -308,7 +314,8 @@ def test_gemini_model_marks_tool_errors() -> None:
             {
                 "type": "function_call_output",
                 "call_id": "call_write",
-                "output": '{"error": "write failed"}',
+                "output": "Error: write failed",
+                "is_error": True,
             },
         ]
     )
@@ -401,7 +408,21 @@ def test_gemini_model_converts_image_tool_results() -> None:
     }
 
 
-def test_gemini_model_charges_flash_lite_thought_tokens() -> None:
+@pytest.mark.parametrize(
+    ("model_name", "expected_cost"),
+    [
+        ("gemini-4-carbon", 0.00412),
+        ("gemini-4-neon", 0.00309),
+        ("gemini-4-hydrogen", 0.001545),
+        ("gemini-3.8-flash", 0.00077625),
+    ],
+)
+def test_gemini_model_charges_thought_tokens_as_output(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, expected_cost: float
+) -> None:
+    monkeypatch.setattr(
+        "articraft.agent.provider.gemini.date", SimpleNamespace(today=lambda: date(2026, 12, 8))
+    )
     model, _client = gemini_model(
         [
             text_response(
@@ -412,12 +433,20 @@ def test_gemini_model_charges_flash_lite_thought_tokens() -> None:
                 thought_tokens=5,
             )
         ],
-        gemini_model="gemini-3.5-flash-lite",
+        gemini_model=model_name,
     )
 
     result = run(model.query([{"role": "user", "content": "build"}]))
 
-    assert result["cost"] == 0.0003355
+    assert result["cost"] == expected_cost
+
+
+def test_gemini_flash_leaves_introductory_prices_in_2027() -> None:
+    usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
+
+    assert _response_cost("gemini-3.8-flash", usage, today=date(2026, 12, 31)) == 4.5
+    assert _response_cost("gemini-3.8-flash", usage, today=date(2027, 1, 1)) == 9.0
+    assert _response_cost("gemini-4-carbon", usage, today=date(2027, 1, 1)) == 24.0
 
 
 def test_gemini_model_passes_unrecognized_model_to_provider() -> None:
@@ -437,10 +466,12 @@ def test_gemini_model_exposes_conservative_context_window() -> None:
     model, _client = gemini_model([text_response("done")])
 
     assert model.context_window_tokens == 272_000
-    assert context_window_tokens_for("gemini-3.6-flash") == 272_000
-    assert context_window_tokens_for("gemini-3.5-flash-lite") == 272_000
-    assert context_window_tokens_for("gemini-3.1-pro-preview") is None
-    assert context_window_tokens_for("gemini-3.5-flash") is None
+    assert context_window_tokens_for("gemini-4-carbon") == 272_000
+    assert context_window_tokens_for("gemini-4-neon") == 272_000
+    assert context_window_tokens_for("gemini-4-hydrogen") == 272_000
+    assert context_window_tokens_for("gemini-3.8-flash") == 272_000
+    assert context_window_tokens_for("gemini-3.6-flash") is None
+    assert context_window_tokens_for("gemini-4") is None
 
 
 def test_gemini_model_wraps_provider_errors_and_closes_client() -> None:
@@ -477,7 +508,7 @@ def test_gemini_model_loads_dotenv_key(tmp_path, monkeypatch) -> None:
             [
                 "ARTICRAFT_PROVIDER=gemini",
                 "GEMINI_API_KEY=gemini-test",
-                "ARTICRAFT_GEMINI_MODEL=gemini-3.1-pro-preview",
+                "ARTICRAFT_GEMINI_MODEL=gemini-4-neon",
             ]
         )
     )
@@ -485,5 +516,5 @@ def test_gemini_model_loads_dotenv_key(tmp_path, monkeypatch) -> None:
     settings = get_settings()
 
     assert settings.provider == "gemini"
-    assert settings.gemini_model == "gemini-3.1-pro-preview"
+    assert settings.gemini_model == "gemini-4-neon"
     assert settings.gemini_api_key == "gemini-test"
