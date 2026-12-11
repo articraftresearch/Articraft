@@ -142,7 +142,7 @@ def test_renderer_shows_token_usage_bar() -> None:
     assert "(0.3%)" in out
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6.2-astra", "claude-fable-5-2", "gemini-4-carbon"])
+@pytest.mark.parametrize("model_name", ["gpt-6.3-astra", "claude-fable-5-2", "gemini-4-carbon"])
 def test_renderer_uses_provider_context_window(model_name: str) -> None:
     renderer, console = _renderer()
 

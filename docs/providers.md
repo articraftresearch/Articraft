@@ -8,7 +8,7 @@ Set the API key for the provider that you want to use:
 
 | Provider | API key | Default model | Reference images |
 | --- | --- | --- | --- |
-| OpenAI | `OPENAI_API_KEY` | `gpt-6.2-astra` | Yes |
+| OpenAI | `OPENAI_API_KEY` | `gpt-6.3-astra` | Yes |
 | Anthropic | `ANTHROPIC_API_KEY` | `claude-fable-5-2` | Yes |
 | Gemini | `GEMINI_API_KEY` | `gemini-4-carbon` | Yes |
 | OpenRouter | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | No |
@@ -29,7 +29,7 @@ environment variable to select another model:
 
 | Provider | Models | Environment variable |
 | --- | --- | --- |
-| OpenAI | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` | `ARTICRAFT_MODEL` |
+| OpenAI | `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` | `ARTICRAFT_MODEL` |
 | Anthropic | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | `ARTICRAFT_ANTHROPIC_MODEL` |
 | Gemini | `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash` | `ARTICRAFT_GEMINI_MODEL` |
 

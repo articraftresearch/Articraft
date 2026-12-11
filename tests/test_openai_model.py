@@ -104,7 +104,7 @@ def test_openai_model_uses_websocket(monkeypatch: pytest.MonkeyPatch) -> None:
     assert socket.sent == [
         {
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [{"role": "user", "content": "build a hinge"}],
             "reasoning": {"effort": "high"},
             "include": ["reasoning.encrypted_content"],
@@ -204,7 +204,7 @@ def test_openai_model_returns_estimated_cost(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     ("model_name", "expected_cost"),
     [
-        ("gpt-6.2-astra", 0.00844),
+        ("gpt-6.3-astra", 0.00844),
         ("gpt-6.2-sol", 0.00211),
         ("gpt-6.1-terra", 0.001055),
         ("gpt-6-luna", 0.000106),
@@ -250,11 +250,11 @@ def test_openai_model_returns_estimated_cost_with_cache_writes(
 
 def test_openai_model_exposes_context_window() -> None:
     model = openai_model()
-    assert model.config.openai_model == "gpt-6.2-astra"
+    assert model.config.openai_model == "gpt-6.3-astra"
     assert isinstance(model, ContextSummarizer)
     assert DEFAULT_MAX_TURNS == 100
     assert model.context_window_tokens == 272_000
-    assert context_window_tokens_for("gpt-6.2-astra") == 272_000
+    assert context_window_tokens_for("gpt-6.3-astra") == 272_000
     assert context_window_tokens_for("gpt-6.2-sol") == 272_000
     assert context_window_tokens_for("gpt-6.1-terra") == 272_000
     assert context_window_tokens_for("gpt-6-luna") == 272_000

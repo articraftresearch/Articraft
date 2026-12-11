@@ -14,7 +14,7 @@ def test_openai_defaults_to_the_flagship_at_high_effort(monkeypatch: pytest.Monk
     settings = Settings()  # pyright: ignore[reportCallIssue]
 
     assert settings.provider == "openai"
-    assert settings.selected_model == "gpt-6.2-astra"
+    assert settings.selected_model == "gpt-6.3-astra"
     assert settings.selected_reasoning_effort == "high"
 
 

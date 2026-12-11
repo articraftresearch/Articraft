@@ -35,7 +35,7 @@ class _ModelSpec:
 # Prices are USD per million tokens: input, cached input, output, 30-minute cache write.
 # https://developers.openai.com/api/docs/pricing
 _MODELS = {
-    "gpt-6.2-astra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 8.0, 0.4, 40.0, 10.0),
+    "gpt-6.3-astra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 8.0, 0.4, 40.0, 10.0),
     "gpt-6.2-sol": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 2.0, 0.1, 10.0, 2.5),
     "gpt-6.1-terra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 1.0, 0.05, 5.0, 1.25),
     "gpt-6-luna": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 0.1, 0.01, 0.5, 0.125),
