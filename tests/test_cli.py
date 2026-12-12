@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, ClassVar
 
+import pytest
 from typer.testing import CliRunner
 
 from articraft import api, app
@@ -132,6 +133,30 @@ def test_cli_physics_flag_enables_the_physics_lane(monkeypatch, tmp_path: Path) 
     assert result.exit_code == 0
     assert FakeOpenAIModel.instances[0].settings.physics_enabled is True
     assert FakeEnvironment.instances[0].kwargs["physics_enabled"] is True
+
+
+def test_image_tool_is_independent_of_ambientcg(monkeypatch) -> None:
+    reset_fakes()
+    monkeypatch.setattr(api, "create_model", FakeOpenAIModel)
+    monkeypatch.setattr(api, "LocalWorkspace", FakeEnvironment)
+    monkeypatch.setattr(api, "Agent", FakeAgent)
+    monkeypatch.setattr(app, "get_settings", lambda: Settings(openai_api_key="sk-test"))
+    monkeypatch.setattr(app, "_apply_textures", lambda _: pytest.fail("unexpected ambientCG pass"))
+
+    result = CliRunner().invoke(
+        app.cli,
+        [
+            "generate",
+            "a sign",
+            "--image-gen",
+            "--image-model",
+            "gpt-image-2.5-sunburst",
+            "--no-tui",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert FakeAgent.instances[0].kwargs["image_generator"].model == "gpt-image-2.5-sunburst"
 
 
 def test_cli_applies_textures_only_after_generation(monkeypatch) -> None:

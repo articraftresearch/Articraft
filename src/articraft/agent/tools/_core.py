@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
 from articraft import package_dir
+from articraft.agent.protocols import ImageGenerator
 from articraft.agent.tools._exec import ExecSessions
 from articraft.agent.tools._paths import scoped_path
 from articraft.compiler.result import CompilePayload
@@ -42,6 +43,8 @@ class ToolContext:
     run_dir: Path
     workspace: Path
     """The directory the agent edits: ``run_dir / "workspace"``."""
+    image_generator: ImageGenerator | None = None
+    image_cost: float = 0.0
     compile_result: CompilePayload | None = None
     successful_compile_result: CompilePayload | None = None
     successful_compile_digest: str | None = None

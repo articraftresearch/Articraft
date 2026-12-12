@@ -238,7 +238,7 @@ def _tracked_paths(messages: list[dict[str, Any]]) -> tuple[list[str], list[str]
             path = _arguments(call).get("path")
             if not isinstance(path, str) or not path:
                 continue
-            if call.get("name") in {"write", "edit"}:
+            if call.get("name") in {"write", "edit", "generate_image"}:
                 modified.add(path)
             elif call.get("name") == "view_image":
                 inspected.add(path)

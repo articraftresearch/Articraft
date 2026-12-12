@@ -90,6 +90,7 @@ if TYPE_CHECKING:
         TestMetric,
         TestReport,
     )
+    from articraft.sdk.textures import box_uv, cylindrical_uv, planar_uv, spherical_uv
     from articraft.sdk.visual import (
         ImagePoint,
         LineOverlay,
@@ -179,6 +180,7 @@ _HOMES = {
         "TestMetric",
         "TestReport",
     ),
+    "articraft.sdk.textures": ("box_uv", "cylindrical_uv", "planar_uv", "spherical_uv"),
     "articraft.sdk.visual": (
         "ImagePoint",
         "LineOverlay",
@@ -272,6 +274,10 @@ __all__ = [
     "WirePolylineGeometry",
     "analyze_mesh_health",
     "annotate_image",
+    "box_uv",
+    "cylindrical_uv",
     "mesh_overlaps",
+    "planar_uv",
     "render_view",
+    "spherical_uv",
 ]

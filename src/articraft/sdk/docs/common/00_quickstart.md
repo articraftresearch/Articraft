@@ -90,6 +90,7 @@ Read only the reference that applies to your next task:
 - Read `docs/sdk/common/35_joints.md` for joints and articulations.
 - Read `docs/sdk/common/37_materials.md` for materials and mass.
 - Read `docs/sdk/common/38_simulation_settings.md` for gravity and initial motion.
+- Read `docs/sdk/common/39_textures.md` for artwork and UV maps.
 - Read `docs/sdk/common/40_testing.md` for checks and geometry inspection.
 - Visual views and report artifacts: `docs/sdk/common/45_visual_evidence.md`.
 - Read `docs/sdk/common/50_usdz_export.md` for USDZ output.

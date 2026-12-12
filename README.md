@@ -51,6 +51,20 @@ uv run articraft --image reference.png "reconstruct this desk lamp"
 
 OpenAI, Anthropic, and Gemini accept reference images. OpenRouter accepts text only.
 
+## Give the agent an image generator
+
+```shell
+uv run articraft --image-gen "a tea tin with a printed mountain panorama"
+```
+
+With `--image-gen`, the agent can generate or edit artwork with OpenAI, inspect
+the images and place them on the model. The flag is off by default. Each call
+can incur a charge and there is no separate image limit. The agent can reuse
+saved images across shapes and recompiles. The final USDZ includes the artwork.
+
+See the [image options](docs/providers.md#generate-artwork) and the
+[SDK texture guide](src/articraft/sdk/docs/common/39_textures.md).
+
 ## Use the Python API
 
 Call `generate()` when your program can wait for the complete result:

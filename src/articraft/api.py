@@ -21,6 +21,7 @@ from typing import Any, Literal, cast, get_args
 from articraft.agent import Agent, events
 from articraft.agent.provider import create_model
 from articraft.agent.provider.anthropic import anthropic_api_key_value
+from articraft.agent.provider.openai_images import OpenAIImages
 from articraft.agent.workspace import LocalWorkspace
 from articraft.settings import Provider, Settings, get_settings
 
@@ -61,6 +62,8 @@ def generate(
     provider: Provider | None = None,
     model: str | None = None,
     image: Path | str | None = None,
+    image_gen: bool = False,
+    image_model: str | None = None,
     output_dir: Path | str | None = None,
     on_event: EventHandler | None = None,
 ) -> GenerationResult:
@@ -87,6 +90,8 @@ def generate(
             provider=provider,
             model=model,
             image=image,
+            image_gen=image_gen,
+            image_model=image_model,
             output_dir=output_dir,
             on_event=on_event,
         )
@@ -99,6 +104,8 @@ async def generate_async(
     provider: Provider | None = None,
     model: str | None = None,
     image: Path | str | None = None,
+    image_gen: bool = False,
+    image_model: str | None = None,
     output_dir: Path | str | None = None,
     on_event: EventHandler | None = None,
 ) -> GenerationResult:
@@ -117,6 +124,8 @@ async def generate_async(
         get_settings(),
         provider=provider,
         model=model,
+        image_gen=image_gen,
+        image_model=image_model,
         output_dir=Path(output_dir) if output_dir is not None else None,
     )
     if missing := _missing_provider_settings(settings):
@@ -139,6 +148,8 @@ def _resolved_settings(
     effort: str | None = None,
     compile_timeout: float | None = None,
     physics: bool = False,
+    image_gen: bool = False,
+    image_model: str | None = None,
 ) -> Settings:
     """Apply validated CLI or API overrides to ``base``."""
     if provider is not None and provider not in _PROVIDERS:
@@ -151,6 +162,13 @@ def _resolved_settings(
         values["provider"] = provider
     if model is not None:
         values[f"{provider or base.provider}_model"] = model
+    if image_gen and values["provider"] == "openrouter":
+        raise ValueError("--image-gen requires a provider that can inspect images")
+    if image_gen and not (base.openai_api_key or "").strip():
+        raise ValueError("--image-gen requires OPENAI_API_KEY")
+    values["image_gen"] = image_gen
+    if image_model is not None:
+        values["image_model"] = image_model
     if output_dir is not None:
         values["output_dir"] = output_dir
     if effort is not None:
@@ -192,6 +210,8 @@ async def _run_generation(
     )
     model_client = create_model(settings)
     agent_kwargs: dict[str, Any] = {"max_turns": settings.max_turns}
+    if settings.image_gen:
+        agent_kwargs["image_generator"] = OpenAIImages(settings)
     if on_event is not None:
         agent_kwargs["on_event"] = on_event
     return await Agent(model_client, workspace, **agent_kwargs).run(prompt, image_path=image_path)

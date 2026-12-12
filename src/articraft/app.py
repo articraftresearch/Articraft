@@ -57,6 +57,12 @@ def generate(
         "--tui/--no-tui",
         help="Show the live run UI (default: on when attached to a terminal).",
     ),
+    image_gen: bool = typer.Option(
+        False, "--image-gen", help="Allow the agent to generate and edit paid OpenAI images."
+    ),
+    image_model: str | None = typer.Option(
+        None, "--image-model", help="OpenAI image model for --image-gen."
+    ),
     textures: bool = typer.Option(
         False,
         "--textures",
@@ -72,7 +78,9 @@ def generate(
     if image is not None and not image.exists():
         typer.echo(f"reference image does not exist: {image}", err=True)
         raise typer.Exit(2)
-    settings = _settings(provider, model, output_dir, effort, compile_timeout, physics)
+    settings = _settings(
+        provider, model, output_dir, effort, compile_timeout, physics, image_gen, image_model
+    )
     if image is not None and settings.provider == "openrouter":
         typer.echo("OpenRouter does not support reference images.", err=True)
         raise typer.Exit(1)
@@ -310,6 +318,8 @@ def _settings(
     effort: str | None,
     compile_timeout: float | None,
     physics: bool = False,
+    image_gen: bool = False,
+    image_model: str | None = None,
 ) -> Settings:
     try:
         settings = get_settings()
@@ -326,6 +336,8 @@ def _settings(
             effort=effort,
             compile_timeout=compile_timeout,
             physics=physics,
+            image_gen=image_gen,
+            image_model=image_model,
         )
     except ValueError as exc:
         print_settings_error(detail=str(exc))
