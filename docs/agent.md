@@ -41,6 +41,9 @@ The model has these local tools:
 - `read` reads workspace files and the SDK reference, and lists a directory.
 - `grep` searches the workspace and the SDK reference for a pattern.
 - `view_image` opens workspace images and SDK reference figures.
+- `generate_image` is available only with `--image-gen`. It saves a new workspace PNG
+  and returns the path, dimensions, model and estimated cost. The agent opens the file with
+  `view_image`. Context compaction preserves generated paths.
 - `edit` and `write` change workspace files.
 - `exec_command` and `write_stdin` run short local inspections.
 - `compile` builds, checks, and exports the current object.

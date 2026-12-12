@@ -14,6 +14,7 @@ from typing import cast
 import numpy as np
 import trimesh
 import xatlas
+from PIL import Image
 from pxr import (  # pyright: ignore[reportAttributeAccessIssue]
     Gf,
     Kind,
@@ -28,6 +29,7 @@ from pxr import (  # pyright: ignore[reportAttributeAccessIssue]
 )
 
 from articraft.sdk import ambientcg
+from articraft.sdk._bake import bake_texture
 from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk.assembly import (
     WORLD,
@@ -53,9 +55,12 @@ __all__ = [
 
 @dataclass(frozen=True)
 class TextureExportReport:
+    """Track optional ambientCG requests and successes separately from local artwork."""
+
     requested_shapes: int = 0
     textured_shapes: int = 0
     errors: tuple[str, ...] = ()
+    painted_shapes: int = 0
 
 
 @dataclass(frozen=True)
@@ -267,6 +272,7 @@ def _write_body_geometry(
     shared_physics: dict[Material, str] = {}
     requested_shapes = 0
     textured_shapes = 0
+    painted_shapes = 0
 
     for part in bodies:
         part_path = f"{scope_path}/{safe_part_names[part.name]}"
@@ -287,7 +293,7 @@ def _write_body_geometry(
         safe_shape_names = _safe_name_map(shape.name for shape in shape_entries)
         # Only textured shapes write per-part materials; untextured display
         # materials live in the shared /appearances scope.
-        if textured and any(shape.display_material is not None for shape in shape_entries):
+        if textured or any(shape.textures for shape in shape_entries):
             UsdGeom.Scope.Define(stage, materials_path)
         for shape in shape_entries:
             safe_shape = safe_shape_names[shape.name]
@@ -296,9 +302,10 @@ def _write_body_geometry(
 
             display = shape.display_material
             surface = shape.surface_material
-            selection = resolver.resolve(surface) if resolver and surface else None
-            if resolver is not None and surface is not None and surface.texture is not None:
+            selection = None
+            if resolver and surface and surface.texture is not None and not shape.textures:
                 requested_shapes += 1
+                selection = resolver.resolve(surface)
             if selection is not None and display is not None and asset_dir is not None:
                 _write_textured_shape(
                     stage,
@@ -345,7 +352,25 @@ def _write_body_geometry(
                 # UsdShade; the bound UsdPreviewSurface carries the full surface.
                 mesh.CreateDisplayColorAttr([Gf.Vec3f(*display.base_color[:3])])
                 mesh.CreateDisplayOpacityAttr([display.opacity])
-                _bind_shared_appearance(stage, mesh, display, appearances_path, shared_appearances)
+                if shape.textures:
+                    assert asset_dir is not None
+                    baked = bake_texture(trimesh_obj, shape.textures, display.base_color)
+                    path = asset_dir / f"paint_{painted_shapes}.png"
+                    Image.fromarray(baked.pixels).save(path)
+                    primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
+                        "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
+                    )
+                    primvar.Set([Gf.Vec2f(*uv) for uv in baked.uv.reshape(-1, 2).tolist()])  # pyright: ignore[reportAttributeAccessIssue]
+                    # The atlas already includes the base color beneath transparent pixels.
+                    display = display.but(color=(1, 1, 1, display.opacity))
+                    maps = ambientcg.TextureSet(path.stem, str(baked.pixels.shape[0]), path)
+                    _bind_textured_material(stage, mesh, material_path, maps, display, asset_dir)
+                    _attrs(mesh.GetPrim(), {"material:textured": 1.0})
+                    painted_shapes += 1
+                else:
+                    _bind_shared_appearance(
+                        stage, mesh, display, appearances_path, shared_appearances
+                    )
                 _attrs(mesh.GetPrim(), _material_attrs(display))
     errors = tuple(resolver.errors.values()) if resolver is not None else ()
     return (
@@ -353,6 +378,7 @@ def _write_body_geometry(
         TextureExportReport(
             requested_shapes=requested_shapes,
             textured_shapes=textured_shapes,
+            painted_shapes=painted_shapes,
             errors=errors,
         ),
         masses,
@@ -488,6 +514,12 @@ def _bind_textured_material(
         )
         surface.CreateInput("roughness", Sdf.ValueTypeNames.Float).ConnectToSource(
             rough.CreateOutput("r", Sdf.ValueTypeNames.Float)
+        )
+    else:
+        surface.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(authored.roughness)
+    if authored.emissive is not None:
+        surface.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(
+            Gf.Vec3f(*authored.emissive)
         )
     if "normal" in local:
         normal = texture("normalTex", local["normal"], "raw")

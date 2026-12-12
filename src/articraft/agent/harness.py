@@ -18,7 +18,7 @@ from articraft import package_dir
 from articraft.agent import events
 from articraft.agent.compaction import SUMMARY_MAX_OUTPUT_TOKENS, prepare_compaction
 from articraft.agent.images import PreparedImage, prepare_image
-from articraft.agent.protocols import ContextSummarizer, Model, Workspace
+from articraft.agent.protocols import ContextSummarizer, ImageGenerator, Model, Workspace
 from articraft.agent.record import Record, append_conversation
 from articraft.agent.tools import ToolContext
 from articraft.agent.tools._exec import still_running
@@ -41,9 +41,11 @@ class Agent:
         workspace: Workspace,
         *,
         on_event: Callable[[events.Event], None] | None = None,
+        image_generator: ImageGenerator | None = None,
         **kwargs: Any,
     ):
         self.config = AgentConfig(**kwargs)
+        self.image_generator = image_generator
         self.model = model
         self.workspace = workspace
         self.messages: list[dict[str, Any]] = []
@@ -90,10 +92,16 @@ class Agent:
         if image_path is not None and not supports_images:
             raise ValueError("The selected model does not support reference images.")
         image = prepare_image(image_path) if image_path is not None else None
-        tool_schemas = tools.schemas(include_images=supports_images)
+        if self.image_generator is not None and not supports_images:
+            raise ValueError("--image-gen requires a coding model that can inspect images")
+        tool_schemas = tools.schemas(
+            include_images=supports_images, image_gen=self.image_generator is not None
+        )
         self._enabled_tool_names = {str(schema["name"]) for schema in tool_schemas}
         run_id, run_dir = _create_run(self.workspace, prompt, run_id)
-        context = ToolContext(self.workspace, run_dir, run_dir / "workspace")
+        context = ToolContext(
+            self.workspace, run_dir, run_dir / "workspace", image_generator=self.image_generator
+        )
         record_path = run_dir / "record.json"
         try:
             return await self._run_created(
@@ -163,14 +171,20 @@ class Agent:
                 "images": [image.metadata(saved_path)],
             }
 
+        system = _read_prompt("system.md", include_images=supports_images)
+        if self.image_generator is not None:
+            system += f"\nImage generation model: {self.image_generator.model}\n"
+            system += _read_prompt("image_gen.md")
         self.messages = [
             {
                 "role": "system",
-                "content": _read_prompt("system.md", include_images=supports_images),
+                "content": system,
             },
             {
                 "role": "user",
-                "content": _read_sdk_quickstart(include_images=supports_images),
+                "content": _read_sdk_quickstart(
+                    include_images=supports_images, image_gen=self.image_generator is not None
+                ),
             },
             task_message,
         ]
@@ -304,6 +318,10 @@ class Agent:
 
             consecutive_empty_responses = 0
             await self._run_tool_calls(context, tool_calls, conversation_path)
+            if context.image_cost:
+                cost += context.image_cost
+                _save_cost(run_dir, cost, token_usage)
+                context.image_cost = 0.0
         else:
             hit_max_turns = True
 
@@ -660,10 +678,14 @@ def _save_workspace_reference(workspace: Path, image: PreparedImage) -> str:
     return relative.as_posix()
 
 
-def _read_sdk_quickstart(*, include_images: bool = True) -> str:
+def _read_sdk_quickstart(*, include_images: bool = True, image_gen: bool = False) -> str:
     quickstart = (package_dir / "sdk" / "docs" / "common" / "00_quickstart.md").read_text(
         encoding="utf-8"
     )
+    if not image_gen:
+        quickstart = quickstart.replace(
+            "- Read `docs/sdk/common/39_textures.md` for artwork and UV maps.\n", ""
+        )
     if not include_images:
         quickstart = quickstart.replace(
             "- Visual views and report artifacts: `docs/sdk/common/45_visual_evidence.md`.\n",

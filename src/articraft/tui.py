@@ -453,7 +453,7 @@ def _args_summary(name: str, arguments: str) -> str:
         return ""
     if not isinstance(args, dict):
         return ""
-    if name in ("write", "edit", "read"):
+    if name in ("write", "edit", "read", "view_image", "generate_image"):
         return str(args.get("path", ""))
     if name == "exec_command":
         return _clip(str(args.get("command", "")), 60)

@@ -47,6 +47,13 @@ class Settings(BaseSettings):
         default=DEFAULT_OPENAI_MODEL,
         validation_alias="ARTICRAFT_MODEL",
     )
+    image_gen: bool = False
+    image_model: Literal[
+        "gpt-image-2.5-flare",
+        "gpt-image-2.5-sunburst",
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
+    ] = "gpt-image-2.5-flare"
     # One effort for every provider that takes one: OpenAI, Anthropic, and Gemini.
     reasoning_effort: str = Field(
         default="high",

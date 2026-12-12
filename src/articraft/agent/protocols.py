@@ -1,10 +1,7 @@
 """The agent's swappable pieces.
 
-Three things vary between runs: which model answers, how context is compacted
-when it grows too long, and where the work lives. Each is a protocol rather
-than a base class so an implementation only has to match the shape -- the
-providers, the workspaces, and the test fakes all satisfy these structurally
-without importing them.
+Each provider, image generator, summarizer and workspace implements a small
+protocol. The test fakes implement the same protocols.
 
 These live here rather than at the package root because every implementation
 and every consumer is inside ``articraft.agent``, and ``Workspace`` has to
@@ -16,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from articraft.agent.images import PreparedImage
 from articraft.compiler.result import CompilePayload
 
 
@@ -27,6 +25,23 @@ class Model(Protocol):
         tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]: ...
     async def close(self) -> None: ...
+
+
+class ImageGenerator(Protocol):
+    """Return one PNG and its estimated cost in USD."""
+
+    @property
+    def model(self) -> str: ...
+
+    async def generate(
+        self,
+        *,
+        prompt: str,
+        size: str,
+        quality: str,
+        background: str,
+        references: list[PreparedImage],
+    ) -> tuple[bytes, float]: ...
 
 
 @runtime_checkable
@@ -50,4 +65,4 @@ class Workspace(Protocol):
     def compile_path(self, run_dir: Path | str) -> CompilePayload: ...
 
 
-__all__ = ["ContextSummarizer", "Model", "Workspace"]
+__all__ = ["ContextSummarizer", "ImageGenerator", "Model", "Workspace"]

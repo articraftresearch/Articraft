@@ -6,6 +6,7 @@ from articraft.agent.tools._core import Tool, ToolContext, ToolResult, result_it
 from articraft.agent.tools.compile import TOOL as compile_tool
 from articraft.agent.tools.edit import TOOL as edit_tool
 from articraft.agent.tools.exec_command import TOOL as exec_command_tool
+from articraft.agent.tools.generate_image import TOOL as generate_image_tool
 from articraft.agent.tools.grep import TOOL as grep_tool
 from articraft.agent.tools.read import TOOL as read_tool
 from articraft.agent.tools.view_image import TOOL as view_image_tool
@@ -18,6 +19,7 @@ TOOLS: dict[str, Tool[Any]] = {
         read_tool,
         grep_tool,
         view_image_tool,
+        generate_image_tool,
         edit_tool,
         write_tool,
         exec_command_tool,
@@ -27,8 +29,13 @@ TOOLS: dict[str, Tool[Any]] = {
 }
 
 
-def schemas(*, include_images: bool = True) -> list[dict[str, Any]]:
-    return [tool.schema for tool in TOOLS.values() if include_images or tool.name != "view_image"]
+def schemas(*, include_images: bool = True, image_gen: bool = False) -> list[dict[str, Any]]:
+    return [
+        tool.schema
+        for tool in TOOLS.values()
+        if (include_images or tool.name != "view_image")
+        and (image_gen or tool.name != "generate_image")
+    ]
 
 
 @overload

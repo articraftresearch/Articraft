@@ -59,6 +59,29 @@ error if it does not accept the name.
 The live interface cannot estimate cost or context use for an unknown model. The run can
 still continue if the provider accepts the model.
 
+## Generate artwork
+
+Use `--image-gen` or `image_gen=True` in `generate()` or `generate_async()`.
+This enables paid [OpenAI image calls](https://developers.openai.com/api/docs/guides/image-generation)
+during the agent loop. You need `OPENAI_API_KEY` even if you choose Anthropic or
+Gemini to write the code. OpenRouter cannot inspect images in Articraft.
+
+```shell
+uv run articraft --image-gen --image-model gpt-image-2.5-sunburst "a decorated music box"
+```
+
+The image model defaults to `gpt-image-2.5-flare`. Use `--image-model`,
+`image_model=` or `ARTICRAFT_IMAGE_MODEL` to choose Flare or Sunburst from
+GPT Image 2.5 or 2.6. Setting the model alone leaves generation disabled.
+
+Each tool call sends a prompt and any workspace images the agent selects as
+references to OpenAI. It writes one PNG. The run cost includes estimated
+image charges at standard rates. There is no separate limit on image calls.
+
+`--textures` downloads ambientCG maps after generation. It works independently
+of `--image-gen`. Local artwork takes precedence over ambientCG on the same
+shape. Preview and export read local images without calling an image model.
+
 ## Set the reasoning effort
 
 One setting controls how much the model reasons. Set it with `--effort` or
