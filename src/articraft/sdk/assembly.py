@@ -351,17 +351,14 @@ class ResolvedRigidBodyAssembly:
             )
             for body in self.rigid_bodies
         }
-        valid_dof_ids = {
-            joint.joint.dof_id(dof) for joint in self.joints for dof in joint.joint.dofs
-        }
-        unknown_dofs = sorted(set(state.dof_positions) - valid_dof_ids)
+        unknown_dofs = sorted(state.dof_positions.keys() - self._dof_ids())
         if unknown_dofs:
             raise ValidationError(f"physics state contains unknown DOFs: {unknown_dofs!r}")
 
         derived: dict[str, float] = {}
         for resolved_joint in self.joints:
             joint = resolved_joint.joint
-            values = _joint_values(joint, matrices)
+            relative = _relative_motion(joint, matrices)
             authored = {cast(JointAxis, dof.axis): dof for dof in joint.dofs}
             # Euler angles are ambiguous at gimbal lock: with pitch at +-90 the
             # roll and yaw terms describe the same rotation, so a decomposition
@@ -369,17 +366,16 @@ class ResolvedRigidBodyAssembly:
             # moved. When the joint's own values rebuild the pose exactly, they
             # are the honest reading and the decomposition is just one of the
             # several that happen to fit.
-            supplied_free = {
-                joint.dof_id(dof): state.dof_positions[joint.dof_id(dof)]
-                for dof in joint.dofs
-                if joint.dof_id(dof) in state.dof_positions
-            }
-            if supplied_free:
-                candidate = _values_from(joint, supplied_free)
-                if _reproduces_pose(
-                    joint, candidate, matrices, angular_tolerance, linear_tolerance
-                ):
-                    values = candidate
+            positions = state.dof_positions
+            if any(joint.dof_id(dof) in positions for dof in joint.dofs) and np.allclose(
+                relative,
+                _motion_matrix(joint, positions),
+                rtol=0.0,
+                atol=max(angular_tolerance, linear_tolerance) * 10.0,
+            ):
+                values = _values_from(joint, positions)
+            else:
+                values = _joint_values(joint, relative)
             for axis, value in values.items():
                 dof = authored.get(axis)
                 tolerance = angular_tolerance if axis.is_rotational else linear_tolerance
@@ -409,6 +405,9 @@ class ResolvedRigidBodyAssembly:
                 derived[dof_id] = value
         return PhysicsState(matrices, dof_positions=derived)
 
+    def _dof_ids(self) -> set[str]:
+        return {item.joint.dof_id(dof) for item in self.joints for dof in item.joint.dofs}
+
     def forward_kinematics(self, dof_positions: Mapping[str, float] | None = None) -> PhysicsState:
         """Pose the articulation tree and solve unspecified coordinates that close loops."""
 
@@ -418,8 +417,7 @@ class ResolvedRigidBodyAssembly:
             )
             for name, value in dict(dof_positions or {}).items()
         }
-        valid = {joint.joint.dof_id(dof) for joint in self.joints for dof in joint.joint.dofs}
-        unknown = sorted(set(positions) - valid)
+        unknown = sorted(positions.keys() - self._dof_ids())
         if unknown:
             raise ValidationError(f"unknown joint positions: {unknown!r}")
         followers = {coupling.follower: coupling for coupling in self.couplings}
@@ -440,7 +438,7 @@ class ResolvedRigidBodyAssembly:
 
         tree = tuple(item.joint for item in self.joints if not item.exclude_from_articulation)
         closures = tuple(item.joint for item in self.joints if item.exclude_from_articulation)
-        if self.has_closed_loops and _edge_graph_has_cycle(tree):
+        if self.has_closed_loops and _graph_has_cycle(tree):
             raise ValidationError(
                 "closed-loop forward kinematics requires an explicit articulation tree; "
                 "provide a complete PhysicsState for a maximal-coordinate assembly"
@@ -673,7 +671,7 @@ class RigidBodyAssembly:
             for joint in self.joints
         )
         _validate_couplings(self.couplings, resolved_joints)
-        has_closed_loops = _graph_has_cycle(tuple(self.joints))
+        has_closed_loops = _graph_has_cycle(self.joints)
         transforms = _propagate_transforms(
             tuple(self.rigid_bodies),
             tuple(self.joints),
@@ -792,7 +790,7 @@ def _resolve_articulations(
     for articulation in assembly.articulations:
         selected = articulation.joints
         if selected is None:
-            if len(assembly.articulations) != 1 or _graph_has_cycle(tuple(assembly.joints)):
+            if len(assembly.articulations) != 1 or _graph_has_cycle(assembly.joints):
                 raise ValidationError(
                     f"articulation {articulation.name!r} requires explicit joints because "
                     "the assembly topology is not one unambiguous tree"
@@ -865,7 +863,7 @@ def _validate_articulation_tree(
             f"articulation {articulation.name!r} root must be a RigidBody or Joint"
         )
 
-    if len(selected) != max(0, len(nodes) - 1) or _edge_graph_has_cycle(selected):
+    if len(selected) != max(0, len(nodes) - 1) or _graph_has_cycle(selected):
         raise ValidationError(f"articulation {articulation.name!r} joints must form a tree")
     if nodes and not _nodes_connected(nodes, selected):
         raise ValidationError(f"articulation {articulation.name!r} joints must be connected")
@@ -1050,7 +1048,8 @@ def _solve_closed_loops(
         )
         rows: list[float] = []
         for closure in active_closures:
-            joint_values = _joint_values(closure, placed)
+            relative = _relative_motion(closure, placed)
+            joint_values = _joint_values(closure, relative)
             rows.extend(joint_values[axis] for axis in locked[closure])
         return np.asarray(rows, dtype=np.float64)
 
@@ -1187,16 +1186,8 @@ def _values_from(joint: Joint, positions: Mapping[str, float]) -> dict[JointAxis
     return values
 
 
-def _reproduces_pose(
-    joint: Joint,
-    values: Mapping[JointAxis, float],
-    transforms: Mapping[str, Mat4],
-    angular_tolerance: float,
-    linear_tolerance: float,
-) -> bool:
-    """Whether these axis values rebuild the joint's actual relative transform."""
-
-    positions = {joint.dof_id(dof): values[cast(JointAxis, dof.axis)] for dof in joint.dofs}
+def _relative_motion(joint: Joint, transforms: Mapping[str, Mat4]) -> Mat4:
+    """The pose of the second joint frame expressed in the first."""
     body0 = (
         np.identity(4, dtype=np.float64)
         if joint.body0 is WORLD
@@ -1207,28 +1198,12 @@ def _reproduces_pose(
         if joint.body1 is WORLD
         else transforms[cast(RigidBody, joint.body1).name]
     )
-    actual = np.linalg.inv(body0 @ _frame_matrix(joint.frame0)) @ (
+    return np.linalg.inv(body0 @ _frame_matrix(joint.frame0)) @ (
         body1 @ _frame_matrix(joint.frame1)
     )
-    rebuilt = _motion_matrix(joint, positions)
-    tolerance = max(angular_tolerance, linear_tolerance)
-    return bool(np.allclose(actual, rebuilt, rtol=0.0, atol=tolerance * 10.0))
 
 
-def _joint_values(joint: Joint, transforms: Mapping[str, Mat4]) -> dict[JointAxis, float]:
-    body0 = (
-        np.identity(4, dtype=np.float64)
-        if joint.body0 is WORLD
-        else transforms[cast(RigidBody, joint.body0).name]
-    )
-    body1 = (
-        np.identity(4, dtype=np.float64)
-        if joint.body1 is WORLD
-        else transforms[cast(RigidBody, joint.body1).name]
-    )
-    relative = np.linalg.inv(body0 @ _frame_matrix(joint.frame0)) @ (
-        body1 @ _frame_matrix(joint.frame1)
-    )
+def _joint_values(joint: Joint, relative: Mat4) -> dict[JointAxis, float]:
     return {
         JointAxis.TRANS_X: float(relative[0, 3]),
         JointAxis.TRANS_Y: float(relative[1, 3]),
@@ -1272,21 +1247,15 @@ def _rotation_values(joint: Joint, relative: Mat4) -> dict[JointAxis, float]:
         angle = math.atan2(sine, cosine)
         values[free[0]] = angle
         rotation = Rotation.from_rotvec(-angle * direction).as_matrix() @ rotation
-    leftover = _rotation_vector(rotation)
+    leftover = Rotation.from_matrix(rotation).as_rotvec()
     for axis in (JointAxis.ROT_X, JointAxis.ROT_Y, JointAxis.ROT_Z):
         if axis not in free:
             values[axis] = float(leftover[axis.component])
     return values
 
 
-def _rotation_vector(rotation: np.ndarray) -> np.ndarray:
-    """The axis-angle vector of a rotation matrix; zero for the identity."""
-
-    return Rotation.from_matrix(rotation).as_rotvec()
-
-
 def _motion_matrix(joint: Joint, positions: Mapping[str, float]) -> Mat4:
-    translation = np.zeros(3, dtype=np.float64)
+    matrix = np.identity(4, dtype=np.float64)
     rotation = np.zeros(3, dtype=np.float64)
     for dof in joint.dofs:
         axis = cast(JointAxis, dof.axis)
@@ -1294,12 +1263,9 @@ def _motion_matrix(joint: Joint, positions: Mapping[str, float]) -> Mat4:
         if axis.is_rotational:
             rotation[axis.component] = value
         else:
-            translation[axis.component] = value
-    matrix = np.identity(4, dtype=np.float64)
+            matrix[axis.component, 3] = value
     matrix[:3, :3] = Rotation.from_euler("xyz", rotation).as_matrix()
-    motion = np.identity(4, dtype=np.float64)
-    motion[:3, 3] = translation
-    return motion @ matrix
+    return matrix
 
 
 def _frame_matrix(frame: JointFrame) -> Mat4:
@@ -1331,13 +1297,7 @@ def _reached(start: JointEndpoint, joints: Iterable[Joint]) -> set[JointEndpoint
     return visited
 
 
-def _graph_has_cycle(joints: tuple[Joint, ...]) -> bool:
-    """A cycle is a property of the edges; the body list never mattered."""
-
-    return _edge_graph_has_cycle(joints)
-
-
-def _edge_graph_has_cycle(joints: Iterable[Joint]) -> bool:
+def _graph_has_cycle(joints: Iterable[Joint]) -> bool:
     parent: dict[JointEndpoint, JointEndpoint] = {}
 
     def find(node: JointEndpoint) -> JointEndpoint:

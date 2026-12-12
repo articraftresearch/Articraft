@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import typer
 from pydantic import ValidationError
@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from articraft import api
 from articraft.agent.record import Record
 from articraft.compiler.worker import texture_run
-from articraft.settings import DEFAULT_OUTPUT_DIR, Settings, get_settings
+from articraft.settings import DEFAULT_OUTPUT_DIR, Provider, Settings, get_settings
 from articraft.tui import print_settings_error, replay_run, run_live
 from articraft.viewer import load_viewer_run, serve_viewer
 
@@ -33,7 +33,7 @@ def generate(
         resolve_path=True,
         help="Local reference image for reconstruction.",
     ),
-    provider: Literal["openai", "gemini", "anthropic", "openrouter"] | None = typer.Option(
+    provider: Provider | None = typer.Option(
         None,
         "--provider",
         case_sensitive=False,
@@ -304,7 +304,7 @@ def _default_output_dir() -> Path:
 
 
 def _settings(
-    provider: Literal["openai", "gemini", "anthropic", "openrouter"] | None,
+    provider: Provider | None,
     model: str | None,
     output_dir: Path | None,
     effort: str | None,

@@ -55,7 +55,6 @@ class _CollisionEntry:
     shape_name: str
     obj: object
     bounds: Bounds
-    world_vertices: np.ndarray
     world_mesh: trimesh.Trimesh
 
 
@@ -82,8 +81,7 @@ def mesh_overlaps(
             part_name=part,
             shape_name=str(index),
             obj=fcl.CollisionObject(_mesh_to_bvh(mesh), fcl.Transform()),
-            bounds=_points_bounds(np.asarray(mesh.vertices, dtype=np.float64)),
-            world_vertices=np.asarray(mesh.vertices, dtype=np.float64),
+            bounds=_points_bounds(mesh.vertices),
             world_mesh=mesh,
         )
         for part, part_meshes in meshes.items()
@@ -122,7 +120,7 @@ def _meaningful_overlaps(
             query = _collide_entries(entry_a, entry_b, max_contacts=max_contacts)
             if not query.collided:
                 continue
-            solid_intersection = _solid_intersection_volume(entry_a, entry_b)
+            solid_intersection = _mesh_intersection_volume(entry_a.world_mesh, entry_b.world_mesh)
             if solid_intersection is not None:
                 if solid_intersection <= overlap_volume_tol:
                     continue
@@ -131,18 +129,7 @@ def _meaningful_overlaps(
                 and query.max_depth <= _NUMERICAL_CONTACT_DEPTH_TOLERANCE
             ):
                 continue
-            found.append(
-                CollisionQuery(
-                    part_a=query.part_a,
-                    part_b=query.part_b,
-                    shape_a=query.shape_a,
-                    shape_b=query.shape_b,
-                    collided=True,
-                    contacts=query.contacts,
-                    overlap_depth=overlap_depth,
-                    overlap_volume=overlap_volume,
-                )
-            )
+            found.append(query)
     return found
 
 
@@ -160,7 +147,7 @@ def _collide_entries(
     collided = int(fcl.collide(entry_a.obj, entry_b.obj, request, result)) > 0
     overlap_depth = _bounds_overlap_depth(entry_a.bounds, entry_b.bounds)
     if not collided and all(depth > 0.0 for depth in overlap_depth):
-        solid_intersection = _solid_intersection_volume(entry_a, entry_b)
+        solid_intersection = _mesh_intersection_volume(entry_a.world_mesh, entry_b.world_mesh)
         if solid_intersection is not None:
             collided = solid_intersection > 0.0
         else:
@@ -176,13 +163,6 @@ def _collide_entries(
         overlap_depth=overlap_depth,
         overlap_volume=math.prod(overlap_depth),
     )
-
-
-def _solid_intersection_volume(
-    entry_a: _CollisionEntry,
-    entry_b: _CollisionEntry,
-) -> float | None:
-    return _mesh_intersection_volume(entry_a.world_mesh, entry_b.world_mesh)
 
 
 def _open_mesh_buried(mesh_a: trimesh.Trimesh, mesh_b: trimesh.Trimesh) -> bool:

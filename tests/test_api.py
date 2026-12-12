@@ -25,6 +25,7 @@ from articraft.settings import Settings, get_settings
         ("openai", "gpt-future-preview", "openai_model"),
         ("gemini", "gemini-future-preview", "gemini_model"),
         ("anthropic", "claude-future-preview", "anthropic_model"),
+        ("openrouter", "vendor/model", "openrouter_model"),
     ],
 )
 def test_resolved_settings_routes_model_to_selected_provider(
@@ -37,6 +38,17 @@ def test_resolved_settings_routes_model_to_selected_provider(
     assert settings.provider == provider
     assert getattr(settings, field) == model
     assert settings.selected_model == model
+
+
+def test_model_override_uses_the_configured_provider_and_keeps_other_settings() -> None:
+    base = Settings(provider="gemini", gemini_model="original", physics_enabled=True)
+
+    settings = api._resolved_settings(base, model="replacement")
+
+    assert settings.selected_model == "replacement"
+    assert settings.openai_model == base.openai_model
+    assert settings.physics_enabled
+    assert base.selected_model == "original"
 
 
 def test_resolved_settings_validates_overrides(tmp_path: Path) -> None:

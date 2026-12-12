@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from harness import GOOD_MAIN_PY
+from harness import GOOD_MAIN_PY, run
 
 from articraft.agent import Agent
 from articraft.agent.provider import create_model
@@ -16,10 +15,6 @@ from articraft.agent.record import read_conversation
 from articraft.agent.workspace import LocalWorkspace
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_OPENROUTER_MODEL, Settings, get_settings
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 def response(
@@ -688,6 +683,30 @@ def test_openrouter_model_does_not_retry_permanent_provider_error() -> None:
         run(model.query([{"role": "user", "content": "build"}]))
 
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (httpx.Response(200, text="invalid"), "not valid JSON"),
+        (httpx.Response(200, json={"choices": [None]}), "invalid choice"),
+        (httpx.Response(200, json={"error": {"code": 403, "message": "denied"}}), "denied"),
+        (httpx.Response(400, text="bad model"), "HTTP 400.*bad model"),
+    ],
+)
+def test_openrouter_reports_invalid_summary_responses_without_retrying(
+    reply: httpx.Response, message: str
+) -> None:
+    model, client, requests = model_with_responses([reply])
+    with pytest.raises(ModelError, match=message):
+        run(
+            model.summarize_context(
+                [{"role": "user", "content": "summarize"}], max_output_tokens=100
+            )
+        )
+    assert len(requests) == 1
+    run(model.close())
+    assert client.is_closed
 
 
 def test_openrouter_model_retries_rate_limit_and_honors_retry_after(monkeypatch) -> None:

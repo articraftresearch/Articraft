@@ -46,9 +46,6 @@ class DistanceFinding:
     contacts: tuple[ContactInfo, ...] = ()
 
 
-DistanceQuery: TypeAlias = DistanceFinding
-
-
 @dataclass(frozen=True)
 class GeometryConnectivityFinding:
     part: str
@@ -87,11 +84,10 @@ class MeshCollisionKernel:
         return _array_to_vec3(transform[:3, 3]) or (0.0, 0.0, 0.0)
 
     def part_world_vertices(self, part_name: str, pose: Pose) -> np.ndarray:
-        entries = self._selector_entries(part_name, None, pose)
-        vertices = [entry.world_vertices for entry in entries]
+        entries = self._selector_entries(part_name, None, self.world_transforms(pose))
+        vertices = [entry.world_mesh.vertices for entry in entries]
         if not vertices:
             raise ValidationError(f"part {part_name!r} has no geometry")
-        # Bounds vertices are sufficient for all projection and bounds checks.
         return np.concatenate(vertices, axis=0)
 
     def part_world_bounds(self, part_name: str, pose: Pose) -> Bounds:
@@ -103,7 +99,8 @@ class MeshCollisionKernel:
         shape_name: str,
         pose: Pose,
     ) -> Bounds:
-        return self._selector_entries(part_name, shape_name, pose)[0].bounds
+        transforms = self.world_transforms(pose)
+        return self._selector_entries(part_name, shape_name, transforms)[0].bounds
 
     def world_transforms(self, pose: Pose) -> dict[str, Mat4]:
         """Where every body sits, for a pose keyed by joint or by DOF."""
@@ -163,7 +160,7 @@ class MeshCollisionKernel:
         shape_a: str | None = None,
         shape_b: str | None = None,
         max_contacts: int = 16,
-    ) -> DistanceQuery:
+    ) -> DistanceFinding:
         pairs = self._entry_pairs(part_a, part_b, shape_a, shape_b, pose)
         distances = [
             _distance_entries(entry_a, entry_b, max_contacts=max_contacts)
@@ -178,13 +175,13 @@ class MeshCollisionKernel:
         pose: Pose,
         *,
         max_contacts: int = 16,
-    ) -> list[DistanceQuery]:
+    ) -> list[DistanceFinding]:
         parts = [body.name for body in self.resolved.rigid_bodies]
         by_part: dict[str, list[_CollisionEntry]] = {part: [] for part in parts}
         for entry in self._all_entries(pose):
             by_part[entry.part_name].append(entry)
 
-        results: list[DistanceQuery] = []
+        results: list[DistanceFinding] = []
         for index, part_a in enumerate(parts):
             for part_b in parts[index + 1 :]:
                 distances = [
@@ -263,10 +260,10 @@ class MeshCollisionKernel:
         self,
         part_name: str,
         shape_name: str | None,
-        pose: Pose,
+        transforms: Mapping[str, Mat4],
     ) -> list[_CollisionEntry]:
         part = self.resolved.get_rigid_body(part_name)
-        transform = self.world_transforms(pose).get(part.name)
+        transform = transforms.get(part.name)
         if transform is None:
             raise ValidationError(f"unknown part: {part.name!r}")
         if shape_name is not None:
@@ -286,8 +283,9 @@ class MeshCollisionKernel:
         shape_b: str | None,
         pose: Pose,
     ) -> list[tuple[_CollisionEntry, _CollisionEntry]]:
-        entries_a = self._selector_entries(part_a, shape_a, pose)
-        entries_b = self._selector_entries(part_b, shape_b, pose)
+        transforms = self.world_transforms(pose)
+        entries_a = self._selector_entries(part_a, shape_a, transforms)
+        entries_b = self._selector_entries(part_b, shape_b, transforms)
         return [
             (entry_a, entry_b)
             for entry_a in entries_a
@@ -307,13 +305,11 @@ class MeshCollisionKernel:
         local_mesh = self._local_mesh(geometry)
         world_mesh = local_mesh.mesh.copy()
         world_mesh.apply_transform(transform)
-        world_vertices = np.asarray(world_mesh.vertices, dtype=np.float64)
         return _CollisionEntry(
             part_name=part_name,
             shape_name=shape_name,
             obj=fcl.CollisionObject(local_mesh.fcl_model, _fcl_transform(transform)),
-            bounds=_points_bounds(world_vertices),
-            world_vertices=world_vertices,
+            bounds=_points_bounds(world_mesh.vertices),
             world_mesh=world_mesh,
         )
 
@@ -391,10 +387,10 @@ def _distance_entries(
     entry_b: _CollisionEntry,
     *,
     max_contacts: int,
-) -> DistanceQuery:
+) -> DistanceFinding:
     collision = _collide_entries(entry_a, entry_b, max_contacts=max_contacts)
     if collision.collided:
-        return DistanceQuery(
+        return DistanceFinding(
             part_a=entry_a.part_name,
             part_b=entry_b.part_name,
             shape_a=entry_a.shape_name,
@@ -413,7 +409,7 @@ def _distance_entries(
     if isinstance(nearest_points, (list, tuple)) and len(nearest_points) == 2:
         nearest_a = _array_to_vec3(nearest_points[0])
         nearest_b = _array_to_vec3(nearest_points[1])
-    return DistanceQuery(
+    return DistanceFinding(
         part_a=entry_a.part_name,
         part_b=entry_b.part_name,
         shape_a=entry_a.shape_name,

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import logging
@@ -12,7 +11,7 @@ import sys
 import time
 
 import pytest
-from harness import fake_compile_payload
+from harness import fake_compile_payload, run
 from PIL import Image
 
 from articraft.agent.images import LIMITS, prepare_image
@@ -21,10 +20,6 @@ from articraft.agent.tools._core import workspace_digest
 from articraft.agent.tools._exec import ExecSessions
 from articraft.agent.workspace.local import LocalWorkspace
 from articraft.compiler.feedback import build_compile_report_from_payload
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 def context(tmp_path) -> ToolContext:

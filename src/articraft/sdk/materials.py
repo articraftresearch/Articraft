@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import ClassVar, TypeAlias
 
-from articraft.sdk._values import _positive
+from articraft.sdk._values import _as_vec3, _positive
 from articraft.sdk.errors import ValidationError
 
 Color: TypeAlias = tuple[float, float, float, float]
@@ -197,25 +197,19 @@ def _as_color(value: Sequence[float], *, field_name: str) -> Color:
         raise ValidationError(f"{field_name} must have 3 or 4 numeric values")
     if any(not math.isfinite(component) for component in raw):
         raise ValidationError(f"{field_name} values must be finite")
-    if any(component < 0.0 or component > 1.0 for component in raw):
-        raise ValidationError(f"{field_name} values must be between 0.0 and 1.0")
+    _check_color_range(raw, field_name)
     return raw
 
 
 def _as_rgb(value: Sequence[float], *, field_name: str) -> Rgb:
-    if isinstance(value, (str, bytes)):
-        raise ValidationError(f"{field_name} must have 3 numeric values")
-    try:
-        raw = tuple(float(component) for component in value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValidationError(f"{field_name} must have 3 numeric values") from exc
-    if len(raw) != 3:
-        raise ValidationError(f"{field_name} must have 3 numeric values")
-    if any(not math.isfinite(component) for component in raw):
-        raise ValidationError(f"{field_name} values must be finite")
-    if any(component < 0.0 or component > 1.0 for component in raw):
-        raise ValidationError(f"{field_name} values must be between 0.0 and 1.0")
+    raw = _as_vec3(value, field_name)
+    _check_color_range(raw, field_name)
     return raw
+
+
+def _check_color_range(color: Sequence[float], field_name: str) -> None:
+    if any(component < 0.0 or component > 1.0 for component in color):
+        raise ValidationError(f"{field_name} values must be between 0.0 and 1.0")
 
 
 def _as_unit(value: float, *, field_name: str) -> float:

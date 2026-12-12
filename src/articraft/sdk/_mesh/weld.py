@@ -20,6 +20,7 @@ from articraft.sdk._mesh.health import (
     _require_healthy_mesh,
     analyze_mesh_health,
 )
+from articraft.sdk._overlap import _mesh_to_bvh
 
 _AXES = {"x": 0, "y": 1, "z": 2}
 _FAR = 1.0e6
@@ -39,14 +40,7 @@ def _require_mesh(geometry: object, label: str) -> MeshGeometry:
 
 
 def _collision_object(mesh: Trimesh) -> fcl.CollisionObject:
-    model = fcl.BVHModel()
-    model.beginModel(len(mesh.vertices), len(mesh.faces))
-    model.addSubModel(
-        np.ascontiguousarray(mesh.vertices, dtype=np.float64),
-        np.ascontiguousarray(mesh.faces, dtype=np.int32),
-    )
-    model.endModel()
-    return fcl.CollisionObject(model, fcl.Transform())
+    return fcl.CollisionObject(_mesh_to_bvh(mesh), fcl.Transform())
 
 
 def _nearest_gap(anchor: MeshGeometry, piece: MeshGeometry) -> tuple[float, np.ndarray]:

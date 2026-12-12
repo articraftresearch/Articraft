@@ -13,6 +13,8 @@ import asyncio
 from pathlib import Path
 from typing import cast
 
+from harness import run
+
 from articraft.agent.tools._exec import (
     MAX_OUTPUT_BYTES,
     ExecSession,
@@ -22,10 +24,6 @@ from articraft.agent.tools._exec import (
 
 HEAD_BUDGET = MAX_OUTPUT_BYTES // 2
 TAIL_BUDGET = MAX_OUTPUT_BYTES - HEAD_BUDGET
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 def test_output_buffer_passes_small_output_through() -> None:

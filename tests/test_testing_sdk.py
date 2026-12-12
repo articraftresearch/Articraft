@@ -139,6 +139,27 @@ def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
     assert context.part_world_bounds(body) == ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
 
 
+def test_geometry_checks_select_the_same_shape_in_a_placed_body() -> None:
+    model = RigidBodyAssembly("selectors")
+    body = model.rigid_body("body")
+    add_box(body, "left", x=-1.0)
+    add_box(body, "right", x=1.0)
+    context = TestContext(model)
+    state = model.physics_state({body: JointFrame(xyz=(2.0, 0.0, 0.0))})
+
+    with context.state(state):
+        assert context.measure_geometry(body, shape="right").bounds == (
+            (2.5, -0.5, -0.5),
+            (3.5, 0.5, 0.5),
+        )
+        assert context.fail_if_mesh_unhealthy("body", shape="right")
+    for check in (context.measure_geometry, context.fail_if_mesh_unhealthy):
+        with pytest.raises(ValidationError, match="shape requires a part selector"):
+            check(shape="left")
+        with pytest.raises(ValidationError, match="unknown shape"):
+            check("body", shape="missing")
+
+
 def test_world_bounds_transform_large_mesh_without_runtime_warnings() -> None:
     model = RigidBodyAssembly("large_mesh_transform")
     root = model.rigid_body("root")

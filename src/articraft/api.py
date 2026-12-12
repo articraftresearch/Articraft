@@ -22,9 +22,8 @@ from articraft.agent import Agent, events
 from articraft.agent.provider import create_model
 from articraft.agent.provider.anthropic import anthropic_api_key_value
 from articraft.agent.workspace import LocalWorkspace
-from articraft.settings import Settings, get_settings
+from articraft.settings import Provider, Settings, get_settings
 
-Provider = Literal["openai", "gemini", "anthropic", "openrouter"]
 GenerationStatus = Literal["success", "error"]
 Event = events.Event
 EventHandler = Callable[[Event], None]
@@ -111,30 +110,6 @@ async def generate_async(
     background thread. ``on_event`` runs on the current event loop and must not
     block it.
     """
-    settings, image_path = _resolve_request(
-        prompt,
-        provider=provider,
-        model=model,
-        image=image,
-        output_dir=output_dir,
-    )
-    payload = await _run_generation(
-        settings,
-        prompt,
-        image_path=image_path,
-        on_event=on_event,
-    )
-    return _result_from_payload(payload)
-
-
-def _resolve_request(
-    prompt: str,
-    *,
-    provider: Provider | None,
-    model: str | None,
-    image: Path | str | None,
-    output_dir: Path | str | None,
-) -> tuple[Settings, Path | None]:
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
 
@@ -150,7 +125,9 @@ def _resolve_request(
     image_path = Path(image) if image is not None else None
     if image_path is not None and not image_path.is_file():
         raise FileNotFoundError(f"reference image not found: {image_path}")
-    return settings, image_path
+
+    payload = await _run_generation(settings, prompt, image_path=image_path, on_event=on_event)
+    return _result_from_payload(payload)
 
 
 def _resolved_settings(
@@ -169,31 +146,19 @@ def _resolved_settings(
             f"unsupported provider: {provider}. Supported providers: {', '.join(_PROVIDERS)}"
         )
 
-    selected_provider = provider or base.provider
-    updates: dict[str, Any] = {
-        key: value
-        for key, value in (
-            ("provider", provider),
-            ("output_dir", output_dir),
-            ("reasoning_effort", effort),
-            ("compile_timeout_seconds", compile_timeout),
-            # The CLI flag only turns the lane on; leaving it off preserves
-            # the environment or .env setting.
-            ("physics_enabled", True if physics else None),
-        )
-        if value is not None
-    }
-    if model is not None:
-        model_key = {
-            "anthropic": "anthropic_model",
-            "gemini": "gemini_model",
-            "openai": "openai_model",
-            "openrouter": "openrouter_model",
-        }[selected_provider]
-        updates[model_key] = model
-
     values = base.model_dump()
-    values.update(updates)
+    if provider is not None:
+        values["provider"] = provider
+    if model is not None:
+        values[f"{provider or base.provider}_model"] = model
+    if output_dir is not None:
+        values["output_dir"] = output_dir
+    if effort is not None:
+        values["reasoning_effort"] = effort
+    if compile_timeout is not None:
+        values["compile_timeout_seconds"] = compile_timeout
+    if physics:
+        values["physics_enabled"] = True
     return Settings.model_validate(values)
 
 

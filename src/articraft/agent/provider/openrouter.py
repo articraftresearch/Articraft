@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from articraft.agent.provider._common import format_exception, token_count
 from articraft.errors import ModelError
 from articraft.settings import Settings, get_settings
 
@@ -56,9 +57,7 @@ class OpenRouterModel:
         if converted_tools:
             request["tools"] = converted_tools
 
-        response = await self._send_with_retries(request)
-        payload = _response_payload(response)
-        _raise_for_provider_error(response.status_code, payload)
+        payload = await self._send_with_retries(request)
         text, tool_calls, provider_content = _assistant_output(payload)
         if not text and not tool_calls and not provider_content:
             raise ModelError("OpenRouter response did not contain text, reasoning, or tool calls")
@@ -87,9 +86,7 @@ class OpenRouterModel:
                 self.config.openrouter_summary_max_output_tokens,
             ),
         }
-        response = await self._send_with_retries(request)
-        payload = _response_payload(response)
-        _raise_for_provider_error(response.status_code, payload)
+        payload = await self._send_with_retries(request)
         text, _, _ = _assistant_output(payload)
         if not text:
             raise ModelError("OpenRouter summary response did not contain text")
@@ -105,9 +102,10 @@ class OpenRouterModel:
         if client is not None:
             await client.aclose()
 
-    async def _send_with_retries(self, request: dict[str, Any]) -> httpx.Response:
-        for attempt in range(1, self.config.openrouter_max_attempts + 1):
-            response: httpx.Response | None = None
+    async def _send_with_retries(self, request: dict[str, Any]) -> dict[str, Any]:
+        attempts = self.config.openrouter_max_attempts
+        for attempt in range(1, attempts + 1):
+            source = "request"
             try:
                 response = await self._client_or_create().post(
                     _API_URL,
@@ -115,59 +113,40 @@ class OpenRouterModel:
                     json=request,
                     timeout=self.config.openrouter_request_timeout_seconds,
                 )
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                if attempt >= self.config.openrouter_max_attempts:
-                    raise ModelError(
-                        f"OpenRouter request failed: {_format_exception(exc)}"
-                    ) from exc
+            except httpx.TransportError as exc:
+                if attempt == attempts:
+                    raise ModelError(f"OpenRouter request failed: {format_exception(exc)}") from exc
+                reason = format_exception(exc)
                 delay = _retry_delay(attempt)
-                logger.warning(
-                    "OpenRouter request failed (attempt %s/%s), retrying in %.2fs: %s",
-                    attempt,
-                    self.config.openrouter_max_attempts,
-                    delay,
-                    _format_exception(exc),
-                )
-                await asyncio.sleep(delay)
-                continue
-
-            if response.status_code < 400:
-                payload = _response_payload(response)
-                provider_status = _embedded_provider_status(payload)
-                if (
-                    provider_status is not None
-                    and _retryable_status(provider_status)
-                    and attempt < self.config.openrouter_max_attempts
-                ):
-                    delay = _retry_delay(attempt, response.headers.get("Retry-After"))
-                    logger.warning(
-                        "OpenRouter provider failed (attempt %s/%s), retrying in %.2fs: "
-                        "provider code %s",
-                        attempt,
-                        self.config.openrouter_max_attempts,
-                        delay,
-                        provider_status,
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-                return response
-
-            if _retryable_status(response.status_code) and (
-                attempt < self.config.openrouter_max_attempts
-            ):
+            else:
+                status = response.status_code
+                if status >= 400:
+                    if attempt == attempts or not _retryable_status(status):
+                        raise ModelError(_provider_error(status, _error_payload(response)))
+                    reason = f"HTTP {status}"
+                else:
+                    # An upstream provider can fail inside a successful HTTP response.
+                    payload = _response_payload(response)
+                    failure = _embedded_error(status, payload)
+                    if failure is None:
+                        return payload
+                    error = failure.get("error")
+                    code = _status_code(error.get("code")) if isinstance(error, dict) else None
+                    if attempt == attempts or code is None or not _retryable_status(code):
+                        raise ModelError(_provider_error(status, failure))
+                    source = "provider"
+                    reason = f"provider code {code}"
                 delay = _retry_delay(attempt, response.headers.get("Retry-After"))
-                logger.warning(
-                    "OpenRouter request failed (attempt %s/%s), retrying in %.2fs: HTTP %s",
-                    attempt,
-                    self.config.openrouter_max_attempts,
-                    delay,
-                    response.status_code,
-                )
-                await asyncio.sleep(delay)
-                continue
 
-            payload = _error_payload(response)
-            raise ModelError(_provider_error(response.status_code, payload))
+            logger.warning(
+                "OpenRouter %s failed (attempt %s/%s), retrying in %.2fs: %s",
+                source,
+                attempt,
+                attempts,
+                delay,
+                reason,
+            )
+            await asyncio.sleep(delay)
 
         raise AssertionError("retry loop did not return or raise")
 
@@ -314,11 +293,10 @@ def _error_payload(response: httpx.Response) -> dict[str, Any]:
     return {"error": {"message": response.text.strip() or "request failed"}}
 
 
-def _raise_for_provider_error(status: int, payload: dict[str, Any]) -> None:
-    error = payload.get("error")
-    if isinstance(error, dict):
-        raise ModelError(_provider_error(status, payload))
-
+def _embedded_error(status: int, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate the first choice and return the object carrying any provider error."""
+    if isinstance(payload.get("error"), dict):
+        return payload
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         raise ModelError(f"OpenRouter response did not contain choices (HTTP {status})")
@@ -326,20 +304,7 @@ def _raise_for_provider_error(status: int, payload: dict[str, Any]) -> None:
     if not isinstance(first, dict):
         raise ModelError(f"OpenRouter response contained an invalid choice (HTTP {status})")
     if isinstance(first.get("error"), dict) or first.get("finish_reason") == "error":
-        raise ModelError(_provider_error(status, first))
-
-
-def _embedded_provider_status(payload: dict[str, Any]) -> int | None:
-    error = payload.get("error")
-    if isinstance(error, dict):
-        return _status_code(error.get("code"))
-
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return None
-    choice_error = choices[0].get("error")
-    if isinstance(choice_error, dict):
-        return _status_code(choice_error.get("code"))
+        return first
     return None
 
 
@@ -369,11 +334,7 @@ def _provider_error(status: int, payload: dict[str, Any]) -> str:
 def _assistant_output(
     payload: dict[str, Any],
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ModelError("OpenRouter response did not contain a valid choice")
-    first = choices[0]
-    message = first.get("message")
+    message = payload["choices"][0].get("message")
     if not isinstance(message, dict):
         raise ModelError("OpenRouter response choice did not contain an assistant message")
 
@@ -415,11 +376,11 @@ def _response_token_usage(payload: dict[str, Any]) -> dict[str, int]:
     if not isinstance(usage, dict):
         return {}
 
-    input_tokens = _int(usage.get("prompt_tokens"))
-    output_tokens = _int(usage.get("completion_tokens"))
-    total_tokens = _int(usage.get("total_tokens")) or input_tokens + output_tokens
+    input_tokens = token_count(usage, "prompt_tokens")
+    output_tokens = token_count(usage, "completion_tokens")
+    total_tokens = token_count(usage, "total_tokens") or input_tokens + output_tokens
     details = usage.get("prompt_tokens_details")
-    cached_input_tokens = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    cached_input_tokens = token_count(details, "cached_tokens") if isinstance(details, dict) else 0
     return {
         "input_tokens": input_tokens,
         "cached_input_tokens": cached_input_tokens,
@@ -457,18 +418,6 @@ def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
             except (OverflowError, TypeError, ValueError):
                 pass
     return min(_RETRY_MAX_SECONDS, _RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
-
-
-def _int(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _format_exception(exc: BaseException) -> str:
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message or repr(exc)}"
 
 
 __all__ = ["OpenRouterModel"]

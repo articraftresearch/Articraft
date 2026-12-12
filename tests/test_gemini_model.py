@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import date
 from types import SimpleNamespace
@@ -8,6 +7,7 @@ from typing import Any
 
 import pytest
 from google.genai import interactions
+from harness import run
 from pydantic import TypeAdapter
 
 from articraft.agent.provider.gemini import (
@@ -17,10 +17,6 @@ from articraft.agent.provider.gemini import (
 )
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_GEMINI_MODEL, Settings, get_settings
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 class FakeInteractions:

@@ -4,6 +4,13 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from articraft.agent.provider._common import (
+    assistant_blocks,
+    format_exception,
+    response_value,
+    system_instructions,
+    token_count,
+)
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_ANTHROPIC_MODEL, Settings, get_settings
 
@@ -61,10 +68,10 @@ class AnthropicModel:
         except ModelError:
             raise
         except Exception as exc:
-            raise ModelError(f"Anthropic request failed: {_format_exception(exc)}") from exc
+            raise ModelError(f"Anthropic request failed: {format_exception(exc)}") from exc
 
         _raise_for_refusal(response)
-        response_content = list(_value(response, "content", []) or [])
+        response_content = list(response_value(response, "content", []) or [])
         text = _response_text(response_content)
         tool_calls = _response_tool_calls(response_content)
         if not text and not tool_calls and not _has_thinking(response_content):
@@ -87,7 +94,7 @@ class AnthropicModel:
         max_output_tokens: int,
     ) -> dict[str, Any]:
         """Create one plain checkpoint with Anthropic's native compaction."""
-        system = _system(messages)
+        system = system_instructions(messages, "Anthropic")
         edit: dict[str, Any] = {
             "type": "compact_20260112",
             "trigger": {
@@ -113,10 +120,10 @@ class AnthropicModel:
         try:
             response = await self._client_or_create().beta.messages.create(**request)
         except Exception as exc:
-            raise ModelError(f"Anthropic summary request failed: {_format_exception(exc)}") from exc
+            raise ModelError(f"Anthropic summary request failed: {format_exception(exc)}") from exc
 
         _raise_for_refusal(response)
-        response_content = list(_value(response, "content", []) or [])
+        response_content = list(response_value(response, "content", []) or [])
         text = _compaction_text(response_content) or _response_text(response_content)
         if not text:
             raise ModelError("Anthropic summary response did not contain a checkpoint")
@@ -149,7 +156,7 @@ class AnthropicModel:
             "betas": [_FALLBACK_BETA],
             "fallbacks": "default",
         }
-        system = _system(messages)
+        system = system_instructions(messages, "Anthropic")
         if system:
             request["system"] = system
         converted_tools = _tools(tools or [])
@@ -177,14 +184,6 @@ def anthropic_api_key_value(settings: Settings) -> str:
     return (settings.anthropic_api_key or "").strip()
 
 
-def _system(messages: list[dict[str, Any]]) -> str:
-    return "\n\n".join(
-        _message_text(message)
-        for message in messages
-        if "type" not in message and message.get("role") == "system"
-    )
-
-
 def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     tool_results: list[dict[str, Any]] = []
@@ -209,10 +208,7 @@ def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _assistant_content(message: dict[str, Any]) -> list[dict[str, Any]]:
-    provider_content = message.get("provider_content")
-    if not isinstance(provider_content, list):
-        raise TypeError("Anthropic assistant messages require provider_content")
-    blocks = [dict(block) for block in provider_content if isinstance(block, dict)]
+    blocks = assistant_blocks(message, "Anthropic")
     if message.get("before_checkpoint"):
         # A thinking block is signed against the transcript that preceded it. Once a
         # checkpoint has replaced that transcript, the turn goes back without it.
@@ -285,13 +281,6 @@ def _image_content(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _message_text(message: dict[str, Any]) -> str:
-    content = message.get("content", "")
-    if not isinstance(content, str):
-        raise TypeError("AnthropicModel messages must use string content")
-    return content
-
-
 def _tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -307,15 +296,15 @@ def _tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _response_text(content: list[Any]) -> str:
     return "".join(
-        str(_value(block, "text"))
+        str(response_value(block, "text"))
         for block in content
-        if _block_type(block) == "text" and _value(block, "text", None)
+        if _block_type(block) == "text" and response_value(block, "text")
     )
 
 
 def _compaction_text(content: list[Any]) -> str:
     for block in reversed(content):
-        block_content = _value(block, "content", None)
+        block_content = response_value(block, "content")
         if _block_type(block) == "compaction" and block_content:
             return str(block_content)
     return ""
@@ -326,9 +315,9 @@ def _response_tool_calls(content: list[Any]) -> list[dict[str, Any]]:
     for block in content:
         if _block_type(block) != "tool_use":
             continue
-        tool_input = _value(block, "input", {})
-        call_id = str(_value(block, "id", ""))
-        name = str(_value(block, "name", ""))
+        tool_input = response_value(block, "input", {})
+        call_id = str(response_value(block, "id", ""))
+        name = str(response_value(block, "name", ""))
         if not call_id or not name:
             raise ModelError("Anthropic tool call did not include an id or name")
         calls.append(
@@ -353,11 +342,11 @@ def _has_thinking(content: list[Any]) -> bool:
 
 
 def _raise_for_refusal(response: Any) -> None:
-    if _value(response, "stop_reason") != "refusal":
+    if response_value(response, "stop_reason") != "refusal":
         return
-    details = _value(response, "stop_details")
-    category = _value(details, "category") or "unspecified"
-    explanation = _value(details, "explanation")
+    details = response_value(response, "stop_details")
+    category = response_value(details, "category") or "unspecified"
+    explanation = response_value(details, "explanation")
     raise ModelError(
         f"Anthropic declined the request (category: {category})"
         + (f": {explanation}" if explanation else "")
@@ -365,67 +354,42 @@ def _raise_for_refusal(response: Any) -> None:
 
 
 def _block_type(block: Any) -> str:
-    return str(_value(block, "type", ""))
+    return str(response_value(block, "type", ""))
 
 
 def _response_token_usage(response: Any) -> dict[str, int]:
-    usage = _value(response, "usage", None)
+    usage = response_value(response, "usage")
     if usage is None:
         return {}
 
-    iterations = _value(usage, "iterations", None)
+    iterations = response_value(usage, "iterations")
     rows = iterations if isinstance(iterations, list) and iterations else [usage]
-    input_tokens = 0
-    output_tokens = 0
-    cache_creation_input_tokens = 0
-    cache_creation_5m_input_tokens = 0
-    cache_creation_1h_input_tokens = 0
-    cache_read_input_tokens = 0
+    input_tokens = output_tokens = cache_reads = 0
+    writes_5m = writes_1h = 0
     for row in rows:
-        input_tokens += _usage_int(row, "input_tokens")
-        output_tokens += _usage_int(row, "output_tokens")
-        row_cache_creation_input_tokens = _usage_int(row, "cache_creation_input_tokens")
-        cache_creation = _value(row, "cache_creation", None)
-        row_cache_creation_5m_input_tokens = _usage_int(
-            cache_creation,
-            "ephemeral_5m_input_tokens",
-        )
-        row_cache_creation_1h_input_tokens = _usage_int(
-            cache_creation,
-            "ephemeral_1h_input_tokens",
-        )
-        detailed_cache_creation_tokens = (
-            row_cache_creation_5m_input_tokens + row_cache_creation_1h_input_tokens
-        )
-        if detailed_cache_creation_tokens:
-            row_cache_creation_input_tokens = detailed_cache_creation_tokens
-        else:
-            row_cache_creation_5m_input_tokens = row_cache_creation_input_tokens
-        cache_creation_input_tokens += row_cache_creation_input_tokens
-        cache_creation_5m_input_tokens += row_cache_creation_5m_input_tokens
-        cache_creation_1h_input_tokens += row_cache_creation_1h_input_tokens
-        cache_read_input_tokens += _usage_int(row, "cache_read_input_tokens")
+        input_tokens += token_count(row, "input_tokens")
+        output_tokens += token_count(row, "output_tokens")
+        cache_reads += token_count(row, "cache_read_input_tokens")
+
+        # Some iterations only report the total. Count those writes at the 5m rate.
+        creation = response_value(row, "cache_creation")
+        short = token_count(creation, "ephemeral_5m_input_tokens")
+        long = token_count(creation, "ephemeral_1h_input_tokens")
+        if short + long == 0:
+            short = token_count(row, "cache_creation_input_tokens")
+        writes_5m += short
+        writes_1h += long
 
     return {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "cache_creation_input_tokens": cache_creation_input_tokens,
-        "cache_creation_5m_input_tokens": cache_creation_5m_input_tokens,
-        "cache_creation_1h_input_tokens": cache_creation_1h_input_tokens,
-        "cache_read_input_tokens": cache_read_input_tokens,
-        "cached_input_tokens": cache_read_input_tokens,
-        "total_tokens": (
-            input_tokens + output_tokens + cache_creation_input_tokens + cache_read_input_tokens
-        ),
+        "cache_creation_input_tokens": writes_5m + writes_1h,
+        "cache_creation_5m_input_tokens": writes_5m,
+        "cache_creation_1h_input_tokens": writes_1h,
+        "cache_read_input_tokens": cache_reads,
+        "cached_input_tokens": cache_reads,
+        "total_tokens": input_tokens + output_tokens + writes_5m + writes_1h + cache_reads,
     }
-
-
-def _usage_int(usage: Any, name: str) -> int:
-    value = _value(usage, name, None)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _response_cost(model: str, usage: dict[str, int]) -> float:
@@ -466,17 +430,6 @@ def _prices_for(model: str, usage: dict[str, int]) -> _Prices | None:
 
 def context_window_tokens_for(model: str) -> int | None:
     return _AGENT_CONTEXT_WINDOW_TOKENS if model in _MODEL_PRICES else None
-
-
-def _value(source: Any, name: str, default: Any = None) -> Any:
-    if isinstance(source, dict):
-        return source.get(name, default)
-    return getattr(source, name, default)
-
-
-def _format_exception(exc: BaseException) -> str:
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message or repr(exc)}"
 
 
 __all__ = [

@@ -7,6 +7,8 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+Provider = Literal["openai", "gemini", "anthropic", "openrouter"]
+
 DEFAULT_OUTPUT_DIR = Path("runs")
 DEFAULT_MAX_TURNS = 100
 DEFAULT_COMPILE_TIMEOUT_SECONDS = 900.0
@@ -37,7 +39,7 @@ class Settings(BaseSettings):
         default=DEFAULT_OUTPUT_DIR,
         validation_alias="ARTICRAFT_OUTPUT_DIR",
     )
-    provider: Literal["openai", "gemini", "anthropic", "openrouter"] = Field(
+    provider: Provider = Field(
         default=DEFAULT_PROVIDER,
         validation_alias="ARTICRAFT_PROVIDER",
     )

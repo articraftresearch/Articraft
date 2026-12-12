@@ -28,19 +28,17 @@ def _non_negative_integer(value: object, name: str) -> int:
     return result
 
 
-def _arrays(mesh: MeshGeometry) -> tuple[np.ndarray, np.ndarray]:
-    value = _require_mesh(mesh).to_trimesh(process=False)
+def _trimmed_mesh(mesh: MeshGeometry) -> trimesh.Trimesh:
+    value = mesh.to_trimesh(process=False)
     value.remove_unreferenced_vertices()
+    return value
+
+
+def _arrays(mesh: MeshGeometry) -> tuple[np.ndarray, np.ndarray]:
+    value = _trimmed_mesh(mesh)
     return (
         np.asarray(value.vertices, dtype=np.float64),
         np.asarray(value.faces, dtype=np.int64),
-    )
-
-
-def _from_arrays(vertices: np.ndarray, faces: np.ndarray) -> MeshGeometry:
-    return MeshGeometry(
-        vertices=[(float(vertex[0]), float(vertex[1]), float(vertex[2])) for vertex in vertices],
-        faces=[(int(face[0]), int(face[1]), int(face[2])) for face in faces],
     )
 
 
@@ -68,7 +66,7 @@ def refine_mesh(
     if max_edge_length <= 0.0 or not math.isfinite(max_edge_length):
         raise ValueError("max_edge_length must be finite and positive")
     max_iterations = _non_negative_integer(max_iterations, "max_iterations")
-    vertices, faces = _arrays(mesh)
+    vertices, faces = _arrays(_require_mesh(mesh))
     refined_vertices, refined_faces = cast(
         "tuple[np.ndarray, np.ndarray]",
         trimesh.remesh.subdivide_to_size(
@@ -79,7 +77,7 @@ def refine_mesh(
             return_index=False,
         ),
     )
-    return _from_arrays(refined_vertices, refined_faces)
+    return MeshGeometry._from_arrays(refined_vertices, refined_faces)
 
 
 def subdivide_mesh(
@@ -112,7 +110,7 @@ def subdivide_mesh(
                 "tuple[np.ndarray, np.ndarray]",
                 trimesh.remesh.subdivide(vertices, faces, return_index=False),
             )
-    return _from_arrays(vertices, faces)
+    return MeshGeometry._from_arrays(vertices, faces)
 
 
 def smooth_mesh(
@@ -131,8 +129,7 @@ def smooth_mesh(
     value = _require_mesh(mesh)
     if iterations == 0:
         return value.copy()
-    vertices, faces = _arrays(value)
-    result = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    result = _trimmed_mesh(value)
     pinned = _boundary_vertices(result) if preserve_boundary else None
     laplacian = trimesh.smoothing.laplacian_calculation(
         result,
@@ -143,10 +140,7 @@ def smooth_mesh(
         iterations=iterations,
         laplacian_operator=laplacian,
     )
-    return _from_arrays(
-        np.asarray(result.vertices, dtype=np.float64),
-        np.asarray(result.faces, dtype=np.int64),
-    )
+    return MeshGeometry.from_trimesh(result)
 
 
 __all__ = ["refine_mesh", "smooth_mesh", "subdivide_mesh"]

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from typing import Any
 
 import anthropic
 import pytest
 from anthropic.types.beta import BetaFallbackBlock
+from harness import run
 
 from articraft.agent.provider.anthropic import (
     AnthropicModel,
@@ -17,10 +17,6 @@ from articraft.agent.provider.anthropic import (
 )
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_ANTHROPIC_MODEL, Settings, get_settings
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 class FakeMessages:

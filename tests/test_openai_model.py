@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any, cast
 
 import pytest
+from harness import run
 
 from articraft.agent import ContextSummarizer
 from articraft.agent.provider.openai import OpenAIModel, context_window_tokens_for
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_MAX_TURNS, DEFAULT_OPENAI_MODEL, Settings, get_settings
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 def response_event(
@@ -669,7 +665,10 @@ def test_openai_model_resends_full_context_when_previous_response_is_lost(
 
     monkeypatch.setattr("articraft.agent.provider.openai.websockets.connect", connect)
     model = openai_model()
-    messages = [{"role": "user", "content": "first question"}]
+    messages = [
+        {"role": "system", "content": "Answer both questions"},
+        {"role": "user", "content": "first question"},
+    ]
 
     run(model.query(messages))
     messages.extend(
@@ -678,12 +677,16 @@ def test_openai_model_resends_full_context_when_previous_response_is_lost(
             {"role": "user", "content": "second question"},
         ]
     )
-    result = run(model.query(messages))
+    tools = [{"type": "function", "name": "read"}]
+    result = run(model.query(messages, tools=tools))
 
     assert result["text"] == "second"
     assert first.closed is True
     assert first.sent[1]["previous_response_id"] == "resp_1"
+    assert first.sent[1]["input"] == [{"role": "user", "content": "second question"}]
     assert "previous_response_id" not in second.sent[0]
+    assert second.sent[0]["instructions"] == "Answer both questions"
+    assert second.sent[0]["tools"] == tools
     assert second.sent[0]["input"] == [
         {"role": "user", "content": "first question"},
         {

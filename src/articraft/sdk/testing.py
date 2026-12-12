@@ -20,6 +20,7 @@ from articraft.sdk._collision import (
     GeometryConnectivityFinding,
     MeshCollisionKernel,
     Vec3,
+    _collision_rank,
     _pair_key,
 )
 from articraft.sdk._mesh.core import geometry_to_trimesh
@@ -37,7 +38,7 @@ from articraft.sdk.assembly import (
     RigidBodyAssembly,
     _frame_matrix,
 )
-from articraft.sdk.bodies import RigidBody, RigidBodyRef
+from articraft.sdk.bodies import Geometry, RigidBody, RigidBodyRef
 from articraft.sdk.errors import LoopClosureError, ValidationError
 from articraft.sdk.frames import BodyFrame
 from articraft.sdk.mass import resolve_mass
@@ -863,7 +864,13 @@ class TestContext:
         shape_a: str | None = None,
         shape_b: str | None = None,
     ) -> DistanceFinding:
-        return self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+        return self._kernel().distance_between(
+            _part_name(part_a, field_name="part_a"),
+            _part_name(part_b, field_name="part_b"),
+            self._placement(),
+            shape_a=shape_a,
+            shape_b=shape_b,
+        )
 
     def _check_poses(
         self,
@@ -924,7 +931,7 @@ class TestContext:
         measured: list[float] = []
 
         def check() -> str | None:
-            result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+            result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
             measured.append(result.distance)
             if result.distance < minimum or (maximum is not None and result.distance > maximum):
                 return _distance_details(result)
@@ -956,7 +963,7 @@ class TestContext:
         tolerance = _non_negative(contact_tol, "contact_tol")
 
         def check() -> str | None:
-            result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+            result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
             if not result.collided and result.distance > tolerance:
                 return _distance_details(result)
             return None
@@ -1055,7 +1062,7 @@ class TestContext:
         contact_tol: float = DEFAULT_CONTACT_TOLERANCE,
         name: str | None = None,
     ) -> bool:
-        result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+        result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
         contact_tol = _non_negative(contact_tol, "contact_tol")
         check_name = name or _check_name("expect_contact", result)
         return self._record(
@@ -1076,7 +1083,7 @@ class TestContext:
         max_distance: float | None = None,
         name: str | None = None,
     ) -> bool:
-        result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+        result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
         min_distance = _non_negative(min_distance, "min_distance")
         maximum = None if max_distance is None else _non_negative(max_distance, "max_distance")
         check_name = name or _check_name("expect_distance", result)
@@ -1551,7 +1558,7 @@ class TestContext:
         for query in remaining:
             key = _pair_key(query.part_a, query.part_b)
             current = representative.get(key)
-            if current is None or _overlap_rank(query) > _overlap_rank(current):
+            if current is None or _collision_rank(query) > _collision_rank(current):
                 representative[key] = query
         details = [_collision_details(representative[key]) for key in sorted(representative)]
         return self._record(
@@ -1603,22 +1610,6 @@ class TestContext:
             shape_b=shape_b,
         )
 
-    def _distance_query(
-        self,
-        part_a: RigidBodyRef,
-        part_b: RigidBodyRef,
-        *,
-        shape_a: str | None,
-        shape_b: str | None,
-    ) -> DistanceFinding:
-        return self._kernel().distance_between(
-            _part_name(part_a, field_name="part_a"),
-            _part_name(part_b, field_name="part_b"),
-            self._placement(),
-            shape_a=shape_a,
-            shape_b=shape_b,
-        )
-
     def _bounds(self, part_name: str, shape_name: str | None) -> Bounds:
         if shape_name is None:
             return self._kernel().part_world_bounds(part_name, self._placement())
@@ -1629,27 +1620,16 @@ class TestContext:
         part: RigidBodyRef | None,
         shape: str | None,
     ) -> list[trimesh.Trimesh]:
-        if shape is not None and part is None:
-            raise ValidationError("shape requires a part selector")
-        selected_part = None if part is None else _part_name(part, field_name="part")
+        geometries = self._selected_geometries(part, shape)
         transforms = self._kernel().world_transforms(self._placement())
         meshes: list[trimesh.Trimesh] = []
-        for model_part in self.model.rigid_bodies:
-            if selected_part is not None and model_part.name != selected_part:
-                continue
-            transform = transforms.get(model_part.name)
+        for part_name, _, geometry in geometries:
+            transform = transforms.get(part_name)
             if transform is None:
                 continue
-            for entry in model_part._iter_shapes():
-                if shape is not None and entry.name != shape:
-                    continue
-                mesh = geometry_to_trimesh(entry.geometry, self.mesh_tolerance).copy()
-                mesh.apply_transform(transform)
-                meshes.append(mesh)
-        if selected_part is not None:
-            self.model.get_rigid_body(selected_part)
-            if shape is not None:
-                self.model.get_rigid_body(selected_part).shape(shape)
+            mesh = geometry_to_trimesh(geometry, self.mesh_tolerance)
+            mesh.apply_transform(transform)
+            meshes.append(mesh)
         if not meshes:
             raise ValidationError("geometry selector did not match any shapes")
         return meshes
@@ -1658,23 +1638,23 @@ class TestContext:
         self,
         part: RigidBodyRef | None,
         shape: str | None,
-    ) -> list[tuple[str, str, object]]:
-        if shape is not None and part is None:
-            raise ValidationError("shape requires a part selector")
-        selected_part = None if part is None else _part_name(part, field_name="part")
-        geometries: list[tuple[str, str, object]] = []
-        for model_part in self.model.rigid_bodies:
-            if selected_part is not None and model_part.name != selected_part:
-                continue
-            geometries.extend(
-                (model_part.name, entry.name, entry.geometry)
-                for entry in model_part._iter_shapes()
-                if shape is None or entry.name == shape
-            )
-        if selected_part is not None:
-            self.model.get_rigid_body(selected_part)
+    ) -> list[tuple[str, str, Geometry]]:
+        if part is None:
             if shape is not None:
-                self.model.get_rigid_body(selected_part).shape(shape)
+                raise ValidationError("shape requires a part selector")
+            bodies = self.model.rigid_bodies
+        else:
+            body = self.model.get_rigid_body(_part_name(part, field_name="part"))
+            if shape is not None:
+                body.shape(shape)  # Report unknown shapes with the available names.
+            bodies = [body]
+
+        geometries = [
+            (body.name, entry.name, entry.geometry)
+            for body in bodies
+            for entry in body._iter_shapes()
+            if shape is None or entry.name == shape
+        ]
         if not geometries:
             raise ValidationError("geometry selector did not match any shapes")
         return geometries
@@ -2016,11 +1996,6 @@ def _groups(names: set[str], adjacency: dict[str, set[str]]) -> list[set[str]]:
         groups.append(group)
         remaining -= group
     return groups
-
-
-def _overlap_rank(query: CollisionQuery) -> tuple[float, float]:
-    depth = query.overlap_depth or (0.0, 0.0, 0.0)
-    return min(depth), query.overlap_volume
 
 
 __all__ = [
