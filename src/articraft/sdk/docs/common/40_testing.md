@@ -347,6 +347,24 @@ into the current world pose.
 
 These methods read the current pose and do not record a check.
 
+### `describe() -> str`
+
+Returns a short text summary of the model in the current pose. It lists the overall size, the
+world bounds and shapes of each body, and each joint.
+
+A joint line gives the world position, the motion axis in world coordinates, and the range.
+Rotation ranges appear in radians and degrees.
+
+```python
+ctx = TestContext(object_model)
+print(ctx.describe())
+with ctx.pose(lid_hinge=1.2):
+    print(ctx.describe())
+```
+
+Use it to check scale, placement, and hinge direction before you render a view. Every compile
+result includes the same summary for the rest pose.
+
 ### `part_world_position(part) -> Vec3`
 
 Returns the part origin in world coordinates. This is the articulation frame position, not the
@@ -563,6 +581,10 @@ largest world bounds span of every named shape. It warns when a shape is larger 
 `max_dimension` meters. It also warns when a shape is more than
 `outlier_ratio` times the median positive shape span.
 
+It also warns when a rotation limit is larger than one full turn. Such a limit is usually a
+value in degrees. Use `math.radians(...)` to convert it. A coupled joint, such as a lead screw,
+does not get this warning.
+
 This check is always nonblocking.
 
 ### Meaningful overlap
@@ -590,6 +612,17 @@ unallowed shape pair for each part pair, chosen by overlap depth and volume.
 
 The baseline check uses the rest pose. Use `with ctx.pose(...)` and an authored exact check when a
 different pose is important to the requested mechanism.
+
+### Overlap of placed meshes
+
+`mesh_overlaps(meshes, *, overlap_tol=0.005, overlap_volume_tol=5e-7, max_contacts=16)` applies
+the same rule to meshes outside an assembly. `meshes` maps a part name to triangle meshes that are
+already in world coordinates. Meshes of one part are never compared.
+
+It returns one `CollisionQuery` for each overlapping mesh pair. A query names its two parts and
+the index of each mesh within its part (`shape_a`, `shape_b`). Its `ContactInfo` contacts carry
+a position, normal, and depth when the collision library reports them. A mesh with no faces or a
+non-finite vertex raises `ValidationError`. Importing `mesh_overlaps` does not load build123d.
 
 ## Choose checks
 

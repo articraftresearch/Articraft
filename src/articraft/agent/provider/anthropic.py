@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date
 from typing import Any
 
+from articraft.agent.provider._common import (
+    assistant_blocks,
+    format_exception,
+    response_value,
+    system_instructions,
+    token_count,
+)
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_ANTHROPIC_MODEL, Settings, get_settings
 
@@ -14,28 +20,30 @@ _MAX_OUTPUT_TOKENS = 128_000
 _MAX_IMAGE_DATA_LENGTH = 10 * 1024 * 1024
 _COMPACTION_BETA = "compact-2026-01-12"
 _COMPACTION_TRIGGER_TOKENS = 50_000
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 _CACHE_WRITE_5M_MULTIPLIER = 1.25
 _CACHE_WRITE_1H_MULTIPLIER = 2.0
-_CACHE_READ_MULTIPLIER = 0.1
-_SONNET_5_STANDARD_PRICING_START = date(2026, 9, 1)
+_THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
 
 
 @dataclass(frozen=True)
 class _Prices:
     input_price: float
     output_price: float
+    cache_read_multiplier: float = 0.1
 
 
+# Prices are USD per million tokens.
+# https://platform.claude.com/docs/en/about-claude/pricing
 _MODEL_PRICES = {
-    "claude-fable-5": _Prices(input_price=10.00, output_price=50.00),
-    "claude-mythos-5": _Prices(input_price=10.00, output_price=50.00),
-    "claude-opus-5": _Prices(input_price=5.00, output_price=25.00),
-    "claude-sonnet-5": _Prices(input_price=2.00, output_price=10.00),
+    "claude-fable-5-2": _Prices(input_price=8.00, output_price=40.00, cache_read_multiplier=0.025),
+    "claude-opus-5-5": _Prices(input_price=4.00, output_price=20.00, cache_read_multiplier=0.05),
+    "claude-sonnet-5-5": _Prices(input_price=2.00, output_price=10.00, cache_read_multiplier=0.05),
+    "claude-haiku-5-5": _Prices(input_price=0.10, output_price=0.50),
 }
-_SONNET_5_STANDARD_PRICES = _Prices(
-    input_price=3.00,
-    output_price=15.00,
-)
+# Haiku 5.5 moves a request to a second rate card once its prompt passes 100K tokens.
+_HAIKU_LONG_PROMPT_TOKENS = 100_000
+_HAIKU_LONG_PROMPT_PRICES = _Prices(input_price=0.50, output_price=2.50)
 KNOWN_MODELS = tuple(_MODEL_PRICES)
 
 
@@ -60,9 +68,10 @@ class AnthropicModel:
         except ModelError:
             raise
         except Exception as exc:
-            raise ModelError(f"Anthropic request failed: {_format_exception(exc)}") from exc
+            raise ModelError(f"Anthropic request failed: {format_exception(exc)}") from exc
 
-        response_content = list(_value(response, "content", []) or [])
+        _raise_for_refusal(response)
+        response_content = list(response_value(response, "content", []) or [])
         text = _response_text(response_content)
         tool_calls = _response_tool_calls(response_content)
         if not text and not tool_calls and not _has_thinking(response_content):
@@ -85,7 +94,7 @@ class AnthropicModel:
         max_output_tokens: int,
     ) -> dict[str, Any]:
         """Create one plain checkpoint with Anthropic's native compaction."""
-        system = _system(messages)
+        system = system_instructions(messages, "Anthropic")
         edit: dict[str, Any] = {
             "type": "compact_20260112",
             "trigger": {
@@ -111,9 +120,10 @@ class AnthropicModel:
         try:
             response = await self._client_or_create().beta.messages.create(**request)
         except Exception as exc:
-            raise ModelError(f"Anthropic summary request failed: {_format_exception(exc)}") from exc
+            raise ModelError(f"Anthropic summary request failed: {format_exception(exc)}") from exc
 
-        response_content = list(_value(response, "content", []) or [])
+        _raise_for_refusal(response)
+        response_content = list(response_value(response, "content", []) or [])
         text = _compaction_text(response_content) or _response_text(response_content)
         if not text:
             raise ModelError("Anthropic summary response did not contain a checkpoint")
@@ -140,15 +150,20 @@ class AnthropicModel:
             "max_tokens": _MAX_OUTPUT_TOKENS,
             "messages": _messages(messages),
             "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            "output_config": {"effort": self.config.reasoning_effort},
+            # When the safety classifiers decline a request, the API retries it on the
+            # model it recommends instead of ending the run.
+            "betas": [_FALLBACK_BETA],
+            "fallbacks": "default",
         }
-        system = _system(messages)
+        system = system_instructions(messages, "Anthropic")
         if system:
             request["system"] = system
         converted_tools = _tools(tools or [])
         if converted_tools:
             request["tools"] = converted_tools
 
-        return await self._client_or_create().messages.create(**request)
+        return await self._client_or_create().beta.messages.create(**request)
 
     def _client_or_create(self) -> Any:
         if self._client is None:
@@ -169,14 +184,6 @@ def anthropic_api_key_value(settings: Settings) -> str:
     return (settings.anthropic_api_key or "").strip()
 
 
-def _system(messages: list[dict[str, Any]]) -> str:
-    return "\n\n".join(
-        _message_text(message)
-        for message in messages
-        if "type" not in message and message.get("role") == "system"
-    )
-
-
 def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     tool_results: list[dict[str, Any]] = []
@@ -194,17 +201,19 @@ def _messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         flush_tool_results()
         if message.get("role") == "user":
             converted.append({"role": "user", "content": _user_content(message)})
-        elif message.get("role") == "assistant":
-            converted.append({"role": "assistant", "content": _assistant_content(message)})
+        elif message.get("role") == "assistant" and (content := _assistant_content(message)):
+            converted.append({"role": "assistant", "content": content})
     flush_tool_results()
     return converted
 
 
 def _assistant_content(message: dict[str, Any]) -> list[dict[str, Any]]:
-    provider_content = message.get("provider_content")
-    if not isinstance(provider_content, list):
-        raise TypeError("Anthropic assistant messages require provider_content")
-    return [dict(block) for block in provider_content if isinstance(block, dict)]
+    blocks = assistant_blocks(message, "Anthropic")
+    if message.get("before_checkpoint"):
+        # A thinking block is signed against the transcript that preceded it. Once a
+        # checkpoint has replaced that transcript, the turn goes back without it.
+        blocks = [block for block in blocks if block.get("type") not in _THINKING_BLOCK_TYPES]
+    return blocks
 
 
 def _tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
@@ -214,7 +223,7 @@ def _tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
         "tool_use_id": str(message.get("call_id") or ""),
         "content": _tool_result_content(output),
     }
-    if _tool_result_is_error(output):
+    if message.get("is_error"):
         block["is_error"] = True
     return block
 
@@ -224,24 +233,6 @@ def _tool_result_content(output: Any) -> str | list[dict[str, Any]]:
         content = _content_items(output)
         return content or json.dumps(output)
     return str(output or "")
-
-
-def _tool_result_is_error(output: Any) -> bool:
-    if isinstance(output, list):
-        output = next(
-            (
-                item.get("text")
-                for item in output
-                if isinstance(item, dict) and item.get("type") == "input_text"
-            ),
-            None,
-        )
-    if isinstance(output, str):
-        try:
-            output = json.loads(output)
-        except json.JSONDecodeError:
-            return False
-    return isinstance(output, dict) and "error" in output
 
 
 def _user_content(message: dict[str, Any]) -> str | list[dict[str, Any]]:
@@ -290,13 +281,6 @@ def _image_content(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _message_text(message: dict[str, Any]) -> str:
-    content = message.get("content", "")
-    if not isinstance(content, str):
-        raise TypeError("AnthropicModel messages must use string content")
-    return content
-
-
 def _tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -312,15 +296,15 @@ def _tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _response_text(content: list[Any]) -> str:
     return "".join(
-        str(_value(block, "text"))
+        str(response_value(block, "text"))
         for block in content
-        if _block_type(block) == "text" and _value(block, "text", None)
+        if _block_type(block) == "text" and response_value(block, "text")
     )
 
 
 def _compaction_text(content: list[Any]) -> str:
     for block in reversed(content):
-        block_content = _value(block, "content", None)
+        block_content = response_value(block, "content")
         if _block_type(block) == "compaction" and block_content:
             return str(block_content)
     return ""
@@ -331,9 +315,9 @@ def _response_tool_calls(content: list[Any]) -> list[dict[str, Any]]:
     for block in content:
         if _block_type(block) != "tool_use":
             continue
-        tool_input = _value(block, "input", {})
-        call_id = str(_value(block, "id", ""))
-        name = str(_value(block, "name", ""))
+        tool_input = response_value(block, "input", {})
+        call_id = str(response_value(block, "id", ""))
+        name = str(response_value(block, "name", ""))
         if not call_id or not name:
             raise ModelError("Anthropic tool call did not include an id or name")
         calls.append(
@@ -347,81 +331,69 @@ def _response_tool_calls(content: list[Any]) -> list[dict[str, Any]]:
 
 
 def _record_block(block: Any) -> dict[str, Any]:
-    return (
-        dict(block) if isinstance(block, dict) else block.model_dump(mode="json", exclude_none=True)
-    )
+    if isinstance(block, dict):
+        return dict(block)
+    # Wire names, so a block such as `fallback` goes back exactly as it arrived.
+    return block.model_dump(mode="json", exclude_none=True, by_alias=True)
 
 
 def _has_thinking(content: list[Any]) -> bool:
-    return any(_block_type(block) in {"thinking", "redacted_thinking"} for block in content)
+    return any(_block_type(block) in _THINKING_BLOCK_TYPES for block in content)
+
+
+def _raise_for_refusal(response: Any) -> None:
+    if response_value(response, "stop_reason") != "refusal":
+        return
+    details = response_value(response, "stop_details")
+    category = response_value(details, "category") or "unspecified"
+    explanation = response_value(details, "explanation")
+    raise ModelError(
+        f"Anthropic declined the request (category: {category})"
+        + (f": {explanation}" if explanation else "")
+    )
 
 
 def _block_type(block: Any) -> str:
-    return str(_value(block, "type", ""))
+    return str(response_value(block, "type", ""))
 
 
 def _response_token_usage(response: Any) -> dict[str, int]:
-    usage = _value(response, "usage", None)
+    usage = response_value(response, "usage")
     if usage is None:
         return {}
 
-    iterations = _value(usage, "iterations", None)
+    iterations = response_value(usage, "iterations")
     rows = iterations if isinstance(iterations, list) and iterations else [usage]
-    input_tokens = 0
-    output_tokens = 0
-    cache_creation_input_tokens = 0
-    cache_creation_5m_input_tokens = 0
-    cache_creation_1h_input_tokens = 0
-    cache_read_input_tokens = 0
+    input_tokens = output_tokens = cache_reads = 0
+    writes_5m = writes_1h = 0
     for row in rows:
-        input_tokens += _usage_int(row, "input_tokens")
-        output_tokens += _usage_int(row, "output_tokens")
-        row_cache_creation_input_tokens = _usage_int(row, "cache_creation_input_tokens")
-        cache_creation = _value(row, "cache_creation", None)
-        row_cache_creation_5m_input_tokens = _usage_int(
-            cache_creation,
-            "ephemeral_5m_input_tokens",
-        )
-        row_cache_creation_1h_input_tokens = _usage_int(
-            cache_creation,
-            "ephemeral_1h_input_tokens",
-        )
-        detailed_cache_creation_tokens = (
-            row_cache_creation_5m_input_tokens + row_cache_creation_1h_input_tokens
-        )
-        if detailed_cache_creation_tokens:
-            row_cache_creation_input_tokens = detailed_cache_creation_tokens
-        else:
-            row_cache_creation_5m_input_tokens = row_cache_creation_input_tokens
-        cache_creation_input_tokens += row_cache_creation_input_tokens
-        cache_creation_5m_input_tokens += row_cache_creation_5m_input_tokens
-        cache_creation_1h_input_tokens += row_cache_creation_1h_input_tokens
-        cache_read_input_tokens += _usage_int(row, "cache_read_input_tokens")
+        input_tokens += token_count(row, "input_tokens")
+        output_tokens += token_count(row, "output_tokens")
+        cache_reads += token_count(row, "cache_read_input_tokens")
+
+        # Some iterations only report the total. Count those writes at the 5m rate.
+        creation = response_value(row, "cache_creation")
+        short = token_count(creation, "ephemeral_5m_input_tokens")
+        long = token_count(creation, "ephemeral_1h_input_tokens")
+        if short + long == 0:
+            short = token_count(row, "cache_creation_input_tokens")
+        writes_5m += short
+        writes_1h += long
 
     return {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "cache_creation_input_tokens": cache_creation_input_tokens,
-        "cache_creation_5m_input_tokens": cache_creation_5m_input_tokens,
-        "cache_creation_1h_input_tokens": cache_creation_1h_input_tokens,
-        "cache_read_input_tokens": cache_read_input_tokens,
-        "cached_input_tokens": cache_read_input_tokens,
-        "total_tokens": (
-            input_tokens + output_tokens + cache_creation_input_tokens + cache_read_input_tokens
-        ),
+        "cache_creation_input_tokens": writes_5m + writes_1h,
+        "cache_creation_5m_input_tokens": writes_5m,
+        "cache_creation_1h_input_tokens": writes_1h,
+        "cache_read_input_tokens": cache_reads,
+        "cached_input_tokens": cache_reads,
+        "total_tokens": input_tokens + output_tokens + writes_5m + writes_1h + cache_reads,
     }
 
 
-def _usage_int(usage: Any, name: str) -> int:
-    value = _value(usage, name, None)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _response_cost(model: str, usage: dict[str, int], *, today: date | None = None) -> float:
-    prices = _prices_for(model, today=today)
+def _response_cost(model: str, usage: dict[str, int]) -> float:
+    prices = _prices_for(model, usage)
     if prices is None or not usage:
         return 0.0
 
@@ -435,7 +407,9 @@ def _response_cost(model: str, usage: dict[str, int], *, today: date | None = No
             usage.get("input_tokens", 0) * prices.input_price
             + cache_creation_5m_input_tokens * prices.input_price * _CACHE_WRITE_5M_MULTIPLIER
             + cache_creation_1h_input_tokens * prices.input_price * _CACHE_WRITE_1H_MULTIPLIER
-            + usage.get("cache_read_input_tokens", 0) * prices.input_price * _CACHE_READ_MULTIPLIER
+            + usage.get("cache_read_input_tokens", 0)
+            * prices.input_price
+            * prices.cache_read_multiplier
             + usage.get("output_tokens", 0) * prices.output_price
         )
         / 1_000_000,
@@ -443,25 +417,19 @@ def _response_cost(model: str, usage: dict[str, int], *, today: date | None = No
     )
 
 
-def _prices_for(model: str, *, today: date | None = None) -> _Prices | None:
-    if model == "claude-sonnet-5" and (today or date.today()) >= _SONNET_5_STANDARD_PRICING_START:
-        return _SONNET_5_STANDARD_PRICES
+def _prices_for(model: str, usage: dict[str, int]) -> _Prices | None:
+    prompt_tokens = (
+        usage.get("input_tokens", 0)
+        + usage.get("cache_creation_input_tokens", 0)
+        + usage.get("cache_read_input_tokens", 0)
+    )
+    if model == "claude-haiku-5-5" and prompt_tokens > _HAIKU_LONG_PROMPT_TOKENS:
+        return _HAIKU_LONG_PROMPT_PRICES
     return _MODEL_PRICES.get(model)
 
 
 def context_window_tokens_for(model: str) -> int | None:
     return _AGENT_CONTEXT_WINDOW_TOKENS if model in _MODEL_PRICES else None
-
-
-def _value(source: Any, name: str, default: Any = None) -> Any:
-    if isinstance(source, dict):
-        return source.get(name, default)
-    return getattr(source, name, default)
-
-
-def _format_exception(exc: BaseException) -> str:
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message or repr(exc)}"
 
 
 __all__ = [

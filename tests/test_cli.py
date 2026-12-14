@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, ClassVar
 
+import pytest
 from typer.testing import CliRunner
 
 from articraft import api, app
@@ -104,7 +105,7 @@ def test_cli_runs_agent_with_only_core_overrides(monkeypatch, tmp_path: Path) ->
     assert result.exit_code == 0
     assert FakeOpenAIModel.instances[0].settings.openai_model == "gpt-future-preview"
     assert FakeOpenAIModel.instances[0].settings.output_dir == output_dir
-    assert FakeOpenAIModel.instances[0].settings.openai_reasoning_effort == "low"
+    assert FakeOpenAIModel.instances[0].settings.reasoning_effort == "low"
     assert FakeOpenAIModel.instances[0].closed is True
     assert FakeOpenAIModel.instances[0].settings.compile_timeout_seconds == 45
     assert FakeEnvironment.instances[0].kwargs == {
@@ -132,6 +133,30 @@ def test_cli_physics_flag_enables_the_physics_lane(monkeypatch, tmp_path: Path) 
     assert result.exit_code == 0
     assert FakeOpenAIModel.instances[0].settings.physics_enabled is True
     assert FakeEnvironment.instances[0].kwargs["physics_enabled"] is True
+
+
+def test_image_tool_is_independent_of_ambientcg(monkeypatch) -> None:
+    reset_fakes()
+    monkeypatch.setattr(api, "create_model", FakeOpenAIModel)
+    monkeypatch.setattr(api, "LocalWorkspace", FakeEnvironment)
+    monkeypatch.setattr(api, "Agent", FakeAgent)
+    monkeypatch.setattr(app, "get_settings", lambda: Settings(openai_api_key="sk-test"))
+    monkeypatch.setattr(app, "_apply_textures", lambda _: pytest.fail("unexpected ambientCG pass"))
+
+    result = CliRunner().invoke(
+        app.cli,
+        [
+            "generate",
+            "a sign",
+            "--image-gen",
+            "--image-model",
+            "gpt-image-2.5-sunburst",
+            "--no-tui",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert FakeAgent.instances[0].kwargs["image_generator"].model == "gpt-image-2.5-sunburst"
 
 
 def test_cli_applies_textures_only_after_generation(monkeypatch) -> None:
@@ -312,7 +337,7 @@ def test_cli_selects_gemini_provider(monkeypatch, tmp_path: Path) -> None:
             "--provider",
             "gemini",
             "--model",
-            "gemini-3.1-pro-preview",
+            "gemini-4-neon",
             "--output-dir",
             str(output_dir),
         ],
@@ -321,9 +346,9 @@ def test_cli_selects_gemini_provider(monkeypatch, tmp_path: Path) -> None:
     assert result.exit_code == 0
     settings = FakeOpenAIModel.instances[0].settings
     assert settings.provider == "gemini"
-    assert settings.gemini_model == "gemini-3.1-pro-preview"
+    assert settings.gemini_model == "gemini-4-neon"
     assert settings.output_dir == output_dir
-    assert settings.selected_model == "gemini-3.1-pro-preview"
+    assert settings.selected_model == "gemini-4-neon"
 
 
 def test_cli_selects_anthropic_provider(monkeypatch, tmp_path: Path) -> None:
@@ -346,7 +371,7 @@ def test_cli_selects_anthropic_provider(monkeypatch, tmp_path: Path) -> None:
             "--provider",
             "anthropic",
             "--model",
-            "claude-opus-5",
+            "claude-opus-5-5",
             "--output-dir",
             str(output_dir),
         ],
@@ -355,9 +380,9 @@ def test_cli_selects_anthropic_provider(monkeypatch, tmp_path: Path) -> None:
     assert result.exit_code == 0
     settings = FakeOpenAIModel.instances[0].settings
     assert settings.provider == "anthropic"
-    assert settings.anthropic_model == "claude-opus-5"
+    assert settings.anthropic_model == "claude-opus-5-5"
     assert settings.output_dir == output_dir
-    assert settings.selected_model == "claude-opus-5"
+    assert settings.selected_model == "claude-opus-5-5"
 
 
 def test_cli_selects_openrouter_provider_with_arbitrary_model(monkeypatch, tmp_path: Path) -> None:

@@ -114,6 +114,7 @@ Start with the [SDK quickstart](../src/articraft/sdk/docs/common/00_quickstart.m
 - [Joints and articulations](../src/articraft/sdk/docs/common/35_joints.md)
 - [Materials and mass](../src/articraft/sdk/docs/common/37_materials.md)
 - [Simulation settings](../src/articraft/sdk/docs/common/38_simulation_settings.md)
+- [Texture placement and custom UV maps](../src/articraft/sdk/docs/common/39_textures.md)
 
 ### Checks and output
 

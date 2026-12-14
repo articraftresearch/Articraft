@@ -24,10 +24,9 @@ async def run(context: ToolContext, args: dict[str, Any]) -> ToolResult:
     image = prepare_image(raster_path, detail=detail)
     requested_label = display_path(context.workspace, requested_path)
     raster_label = display_path(context.workspace, raster_path)
-    result = image.metadata(requested_label)
-    if raster_path != requested_path:
-        result["raster_path"] = raster_label
-    return ToolResult(result, [image.content_item()])
+    shown = "" if raster_path == requested_path else f", shown from {raster_label}"
+    text = f"{requested_label} ({image.width}x{image.height} px, {image.detail} detail{shown})"
+    return ToolResult(text, [image.content_item()])
 
 
 def _raster_path(path: Path) -> Path:

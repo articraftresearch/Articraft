@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import difflib
+import re
 from itertools import pairwise
 from typing import Any
 
@@ -32,7 +34,7 @@ def _replacement_args(args: dict[str, Any]) -> list[tuple[str, str]]:
     return replacements
 
 
-async def run(context: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+async def run(context: ToolContext, args: dict[str, Any]) -> str:
     path = workspace_path(context.workspace, str(args["path"]))
     text = path.read_text(encoding="utf-8")
     matches: list[tuple[int, int, int, str]] = []
@@ -40,7 +42,7 @@ async def run(context: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     for index, (old_text, new_text) in enumerate(replacements):
         count = text.count(old_text)
         if count != 1:
-            raise ValueError(f"edits[{index}].old_text matched {count} times")
+            raise ValueError(f"edits[{index}].old_text {_mismatch(text, old_text, count)}")
         start = text.index(old_text)
         matches.append((start, start + len(old_text), index, new_text))
     matches.sort()
@@ -53,7 +55,29 @@ async def run(context: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     for start, end, _index, new_text in reversed(matches):
         updated = updated[:start] + new_text + updated[end:]
     path.write_text(updated, encoding="utf-8")
-    return {"path": display_path(context.workspace, path), "replaced": len(replacements)}
+    count = len(replacements)
+    return (
+        f"Edited {display_path(context.workspace, path)} "
+        f"({count} replacement{'' if count == 1 else 's'})."
+    )
+
+
+def _mismatch(text: str, old_text: str, count: int) -> str:
+    """Say where the text is, or where the nearest line is, so the retry can be exact."""
+    if count:
+        starts = [match.start() for match in re.finditer(re.escape(old_text), text)]
+        lines = ", ".join(f"L{text.count(chr(10), 0, start) + 1}" for start in starts)
+        return f"matched {count} times ({lines}); add surrounding text so it matches once"
+    wanted = next((line.strip() for line in old_text.splitlines() if line.strip()), "")
+    lines = text.splitlines()
+    close = difflib.get_close_matches(wanted, [line.strip() for line in lines], n=1, cutoff=0.6)
+    if not close:
+        return "matched 0 times; read the file again and copy the text exactly"
+    number = next(index for index, line in enumerate(lines, 1) if line.strip() == close[0])
+    return (
+        f"matched 0 times; the closest line is L{number}: {lines[number - 1]!r}. "
+        "Copy the text exactly, including indentation"
+    )
 
 
 TOOL = Tool(

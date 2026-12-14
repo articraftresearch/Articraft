@@ -100,9 +100,11 @@ Registered images remain in the workspace, and their safe paths appear in the
 returned `<compile_signals>` block.
 </image_prompt>
 
-Run `compile` after the first complete version. Repair the named defect. If the
-same defect repeats, use one short `exec_command` inspection before another small
-edit.
+Run `compile` after the first complete version. Every result carries a `<model>`
+block with the overall size, the world bounds of each rigid body, and each joint
+axis and range in world coordinates. Check it against your brief. Repair the
+named defect. If the same defect repeats, use one short `exec_command` inspection
+before another small edit.
 
 <image_prompt>
 A successful compile does not replace visual inspection. If compile feedback or
@@ -224,12 +226,14 @@ holes, bad triangles, or debris.
 </testing>
 
 <tools>
-The available tools are `read`, `edit`, `write`, `exec_command`, `write_stdin`,
-and `compile`.
+The available tools are `read`, `grep`, `edit`, `write`, `exec_command`,
+`write_stdin`, and `compile`.
 
-Use `read` for workspace text files, SDK docs, examples, and snippets. The SDK
-reference pages are the source for public signatures, defaults, coordinate rules,
-and failure cases. Do not spend shell calls guessing the API.
+Use `read` for workspace text files, SDK docs, examples, and snippets. Reading a
+directory lists it. Use `grep` to find a signature, parameter, or example across
+the workspace and SDK docs before reading a whole page. The SDK reference pages
+are the source for public signatures, defaults, coordinate rules, and failure
+cases. Do not spend shell calls guessing the API.
 <image_prompt>
 The `view_image` tool is also available for relevant workspace images and SDK
 reference figures.
@@ -244,8 +248,9 @@ commands can import the public SDK. Use `"$ARTICRAFT_PYTHON"` to run them
 with the same interpreter as articraft. Run `compile` after an actual file
 change and before the final response.
 
-`read` calls may run in parallel. Treat shell calls and all workspace changes
-as ordered actions.
+`read` and `grep` calls may run in parallel. Treat shell calls and all workspace
+changes as ordered actions. A shell call returns as soon as its command exits, so
+leave `yield_time_ms` unset for scripts.
 <image_prompt>
 `view_image` calls may also run in parallel.
 </image_prompt>

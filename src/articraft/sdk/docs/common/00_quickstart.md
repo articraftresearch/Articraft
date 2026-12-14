@@ -30,6 +30,8 @@ def run_tests() -> TestReport:
 Give each shape a unique name within its body. A color contains RGB or RGBA values from zero
 through one.
 
+Print `ctx.describe()` to check sizes, placement, and joint axes as text.
+
 Make connected shapes overlap within one rigid body. For example, extend a leg into the table
 top by a few millimeters.
 
@@ -76,6 +78,8 @@ loop.
 
 Author every joint in a closed loop. Omit one closing joint from the articulation tree.
 
+Use `model.couple(follower, driver, ratio=...)` when one joint drives another, such as gears or a rack.
+
 ## Read the applicable reference
 
 Read only the reference that applies to your next task:
@@ -86,6 +90,7 @@ Read only the reference that applies to your next task:
 - Read `docs/sdk/common/35_joints.md` for joints and articulations.
 - Read `docs/sdk/common/37_materials.md` for materials and mass.
 - Read `docs/sdk/common/38_simulation_settings.md` for gravity and initial motion.
+- Read `docs/sdk/common/39_textures.md` for artwork and UV maps.
 - Read `docs/sdk/common/40_testing.md` for checks and geometry inspection.
 - Visual views and report artifacts: `docs/sdk/common/45_visual_evidence.md`.
 - Read `docs/sdk/common/50_usdz_export.md` for USDZ output.

@@ -490,3 +490,45 @@ def test_an_unsupported_loop_fails_before_writing_partial_mjcf(tmp_path: Path) -
         write_mjcf(_export(model, tmp_path), output)
 
     assert not output.joinpath("model.xml").exists()
+
+
+def _linked_flaps(*, follower_child_first: bool = False) -> RigidBodyAssembly:
+    """Two flaps on one base, the second geared to swing against the first."""
+    model = RigidBodyAssembly("linked_flaps")
+    base = model.rigid_body("base")
+    base.add(BoxGeometry((0.4, 0.2, 0.05)), name="plate", material=Material.STEEL)
+    swing = JointDOF(JointAxis.ROT_Y, limits=(-1.0, 1.0))
+    ends = {}
+    for name, x in (("left", -0.15), ("right", 0.15)):
+        flap = model.rigid_body(name)
+        flap.add(
+            BoxGeometry((0.02, 0.1, 0.2)).translate(0.0, 0.0, 0.1),
+            name="panel",
+            material=Material.STEEL,
+        )
+        ends[name] = (base.at(JointFrame(xyz=(x, 0.0, 0.03))), flap.at())
+    model.joint("left_hinge", *ends["left"], dofs=swing)
+    model.joint(
+        "right_hinge",
+        *reversed(ends["right"]) if follower_child_first else ends["right"],
+        dofs=swing,
+    )
+    model.articulation("main", root=base)
+    model.couple("right_hinge", "left_hinge", ratio=-1.0)
+    return model
+
+
+def test_a_coupling_becomes_a_mujoco_joint_equality(tmp_path: Path) -> None:
+    path = write_mjcf(_export(_linked_flaps(), tmp_path), tmp_path / "sim")
+    constraint = ET.parse(path).getroot().find(".//equality/joint")
+
+    assert constraint is not None
+    assert (constraint.get("joint1"), constraint.get("joint2")) == ("right_hinge", "left_hinge")
+    assert [float(value) for value in (constraint.get("polycoef") or "").split()][:2] == [0.0, -1.0]
+
+
+def test_a_coupling_across_a_reversed_joint_is_refused_not_dropped(tmp_path: Path) -> None:
+    usdz = _export(_linked_flaps(follower_child_first=True), tmp_path)
+
+    with pytest.raises(SimulationCapabilityError, match="swing free"):
+        write_mjcf(usdz, tmp_path / "sim")

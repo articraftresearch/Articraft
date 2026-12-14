@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TypeAlias
 
 from build123d.topology import Shape
@@ -13,6 +14,7 @@ from articraft.sdk.frames import BodyFrame, FrameSource, _as_joint_frame
 from articraft.sdk.mass import MassProperties
 from articraft.sdk.materials import Color, Material, _as_color, _as_material
 from articraft.sdk.physics import BodyState
+from articraft.sdk.textures import TextureLayer, UVMap
 
 Geometry: TypeAlias = Shape | MeshGeometry
 
@@ -26,6 +28,7 @@ class _ShapeData:
     material: Material | None
     coating: Material | None
     tint: Color | None
+    textures: tuple[TextureLayer, ...] = ()
 
     @property
     def surface_material(self) -> Material | None:
@@ -114,11 +117,54 @@ class RigidBody:
         )
         return shape
 
+    def texture(
+        self,
+        shape: str,
+        image: str | Path,
+        *,
+        uv: UVMap,
+        repeat: bool = False,
+        resolution: int = 1024,
+    ) -> None:
+        """Layer an image over a named shape. UVs outside [0,1] clip unless repeat is set."""
+        self.shape(shape)
+        entry = self._shapes[shape]
+        if entry.display_material is None:
+            raise ValidationError(
+                f"{self.name}/{shape} needs material= or color= under its texture"
+            )
+        if not callable(uv):
+            raise ValidationError("uv must be a mapping function such as planar_uv(...)")
+        path = Path(image)
+        if not path.is_file():
+            raise ValidationError(f"{self.name}/{shape} texture file not found: {path}")
+        if not isinstance(resolution, int) or isinstance(resolution, bool) or resolution <= 0:
+            raise ValidationError("texture resolution must be a positive integer in pixels")
+        if entry.textures and resolution != entry.textures[0].resolution:
+            raise ValidationError(
+                f"{self.name}/{shape} has one atlas. Set resolution={entry.textures[0].resolution} "
+                "or change all layers together."
+            )
+        layer = TextureLayer(path.resolve(), uv, repeat, resolution)
+        self._shapes[shape] = replace(entry, textures=(*entry.textures, layer))
+
+    def __repr__(self) -> str:
+        return f"RigidBody({self.name!r}, shapes={list(self._shapes)!r})"
+
+    @property
+    def shapes(self) -> dict[str, Geometry]:
+        """The named shapes on this body, in the order they were added."""
+
+        return {name: entry.geometry for name, entry in self._shapes.items()}
+
     def shape(self, name: str) -> Geometry:
         shape_name = _as_name(name, field_name="shape name")
         entry = self._shapes.get(shape_name)
         if entry is None:
-            raise ValidationError(f"unknown shape {shape_name!r} on rigid body {self.name!r}")
+            raise ValidationError(
+                f"unknown shape {shape_name!r} on rigid body {self.name!r}; "
+                f"its shapes are {list(self._shapes)!r}"
+            )
         return entry.geometry
 
     def at(self, source: FrameSource = None) -> BodyFrame:

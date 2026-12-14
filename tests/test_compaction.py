@@ -57,7 +57,8 @@ def test_compaction_threshold_and_message_replacement() -> None:
     assert compacted[:3] == messages[:3]
     assert compacted[2]["content"][1]["image_url"].endswith("REFERENCE")
     assert compacted[3]["compaction"]["summary"] == "checkpoint"
-    assert compacted[4:] == plan.recent_messages
+    # The kept assistant turn is marked, so a provider can drop reasoning bound to the old history.
+    assert compacted[4:] == [{**plan.recent_messages[0], "before_checkpoint": True}]
 
 
 def test_summary_input_omits_large_payloads() -> None:

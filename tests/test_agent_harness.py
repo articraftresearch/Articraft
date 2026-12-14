@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 import sys
 from datetime import datetime
@@ -142,6 +143,7 @@ def test_agent_writes_compiles_and_returns_final_response(tmp_path) -> None:
     assert "a box" in first_query.messages[2]["content"]
     assert {tool["name"] for tool in first_query.tools} == {
         "read",
+        "grep",
         "view_image",
         "edit",
         "write",
@@ -266,7 +268,7 @@ def test_agent_sends_typed_image_content_but_records_only_metadata(
 ) -> None:
     async def run_view_image(context, args):
         return ToolResult(
-            {"path": args["path"], "mime_type": "image/png", "bytes": 5},
+            f"{args['path']} (1x1 px, high detail)",
             [
                 {
                     "type": "input_image",
@@ -278,7 +280,7 @@ def test_agent_sends_typed_image_content_but_records_only_metadata(
 
     async def run_write(context, args):
         context.workspace.joinpath(args["path"]).write_text(args["content"], encoding="utf-8")
-        return {"path": args["path"], "bytes": len(args["content"])}
+        return f"Wrote {args['path']} ({len(args['content'])} bytes)."
 
     def inspect_image(query: ModelQuery) -> Response:
         item = next(
@@ -429,10 +431,10 @@ def test_agent_keeps_compile_fresh_after_read(
 ) -> None:
     async def run_write(context, args):
         context.workspace.joinpath(args["path"]).write_text(args["content"], encoding="utf-8")
-        return {"path": args["path"], "bytes": len(args["content"])}
+        return f"Wrote {args['path']} ({len(args['content'])} bytes)."
 
     async def run_read(context, args):
-        return {"path": args["path"], "text": "L1: ok"}
+        return "ok"
 
     monkeypatch.setattr(
         agent_tools,
@@ -543,9 +545,9 @@ def test_running_exec_session_blocks_compile_and_finalization(monkeypatch, tmp_p
 
     def send_stdin(query: ModelQuery) -> Response:
         session_id = next(
-            output["result"]["session_id"]
+            int(match[1])
             for output in query.tool_outputs()
-            if output.get("result", {}).get("session_id")
+            if (match := re.search(r"running with session ID (\d+)", output))
         )
         return calls(
             tool_call(
@@ -587,7 +589,8 @@ def test_running_exec_session_blocks_compile_and_finalization(monkeypatch, tmp_p
     assert result["message"] == "done"
     conversation = read_conversation(tmp_path / "box" / "conversation.jsonl")
     assert any(
-        "finish the running exec_command" in str(event.get("output")) for event in conversation
+        "session 1 is still running" in str(event.get("output")) and event.get("is_error")
+        for event in conversation
     )
     assert any("is still running" in str(event.get("content")) for event in conversation)
 
@@ -620,7 +623,7 @@ def test_agent_does_not_finalize_success_without_a_usdz_result(monkeypatch, tmp_
         context.compile_result = result
         context.successful_compile_result = result
         context.successful_compile_digest = workspace_digest(context.workspace)
-        return result
+        return "status=success"
 
     monkeypatch.setattr(
         agent_tools,
@@ -647,7 +650,7 @@ def test_cached_success_survives_a_later_failed_compile(monkeypatch, tmp_path) -
     async def run_compile(context, args):
         nonlocal attempts
         if context.refresh_compile_freshness():
-            return context.successful_compile_result
+            return "status=success"
         attempts += 1
         if attempts == 1:
             usdz = context.run_dir / "result" / "usdz" / "0000.usdz"
@@ -657,10 +660,10 @@ def test_cached_success_survives_a_later_failed_compile(monkeypatch, tmp_path) -
             context.compile_result = result
             context.successful_compile_result = result
             context.successful_compile_digest = workspace_digest(context.workspace)
-            return result
+            return "status=success"
         result = {"status": "error", "error": "bad geometry"}
         context.compile_result = result
-        return result
+        return "status=error bad geometry"
 
     monkeypatch.setattr(
         agent_tools,
@@ -1074,16 +1077,19 @@ def test_agent_emits_run_events(tmp_path) -> None:
         for event in captured
         if isinstance(event, events.ToolFinished) and event.name == "write"
     )
-    assert write_finished.payload["result"]["path"] == "main.py"
-    assert write_finished.payload["result"]["bytes"] > 0
+    # The event carries the text the model read.
+    assert re.fullmatch(r"Wrote main\.py \(\d+ bytes\)\.", write_finished.output)
+    assert write_finished.is_error is False
 
     compile_finished = next(
         event
         for event in captured
         if isinstance(event, events.ToolFinished) and event.name == "compile"
     )
-    assert "compile_report" in compile_finished.payload["result"]
-    assert "compile_signals" not in compile_finished.payload["result"]
+    # A compile also carries its full result for display, which the model never reads.
+    assert compile_finished.output.startswith("<compile_signals>")
+    assert compile_finished.compile_result is not None
+    assert "compile_report" in compile_finished.compile_result
 
     run_finished = captured[-1]
     assert isinstance(run_finished, events.RunFinished)
@@ -1101,7 +1107,7 @@ def test_agent_runs_parallel_safe_tools_concurrently(monkeypatch, tmp_path) -> N
         max_active = max(max_active, active)
         await asyncio.sleep(0.05)
         active -= 1
-        return {"path": args["path"]}
+        return str(args["path"])
 
     monkeypatch.setattr(
         agent_tools,
@@ -1147,7 +1153,7 @@ def test_agent_batches_parallel_image_inspection(monkeypatch, tmp_path) -> None:
         await asyncio.sleep(0.05)
         active -= 1
         return ToolResult(
-            {"path": args["path"]},
+            str(args["path"]),
             [
                 {
                     "type": "input_image",
@@ -1208,7 +1214,7 @@ def test_agent_serializes_non_parallel_tools(monkeypatch, tmp_path) -> None:
         max_active = max(max_active, active)
         await asyncio.sleep(0.05)
         active -= 1
-        return {"path": args["path"], "bytes": 1}
+        return f"Wrote {args['path']} (1 bytes)."
 
     monkeypatch.setattr(
         agent_tools,

@@ -330,3 +330,106 @@ def test_structural_names_must_be_identifiers() -> None:
 
     # Shape names stay display-only and permissive.
     body.add(Box(0.05, 0.05, 0.05), name="display-shape")
+
+
+def rack_and_pinion() -> RigidBodyAssembly:
+    """A pinion that drives a rack, an idler gear, and a second gear off the idler."""
+    assembly = RigidBodyAssembly("press")
+    base = add_body(assembly, "base")
+    turn = assembly.joint(
+        "turn", base.at(), add_body(assembly, "pinion").at(), dofs=JointDOF("rotZ", limits=(-3, 3))
+    )
+    slide = assembly.joint(
+        "slide",
+        base.at(),
+        add_body(assembly, "rack").at(),
+        dofs=JointDOF("transX", limits=(-0.04, 0.04)),
+    )
+    idler = assembly.joint(
+        "idler", base.at(), add_body(assembly, "gear_a").at(), dofs=JointDOF("rotZ")
+    )
+    assembly.joint("output", base.at(), add_body(assembly, "gear_b").at(), dofs=JointDOF("rotZ"))
+    assembly.couple(slide, turn, ratio=0.01)
+    assembly.couple(idler, "turn", ratio=-2.0)
+    assembly.couple("output.rotZ", idler, ratio=0.5)
+    return assembly
+
+
+def test_a_coupled_dof_follows_its_driver_through_a_chain() -> None:
+    resolved = rack_and_pinion().resolve()
+
+    posed = resolved.forward_kinematics({"turn.rotZ": 1.5})
+
+    assert posed.dof_positions == pytest.approx(
+        {"turn.rotZ": 1.5, "slide.transX": 0.015, "idler.rotZ": -3.0, "output.rotZ": -1.5}
+    )
+    assert posed.body_poses["rack"][0][3] == pytest.approx(0.015)
+    assert resolved.driver_of("output.rotZ") == "turn.rotZ"
+    with pytest.raises(ValidationError, match=r"pose 'turn\.rotZ' instead"):
+        resolved.forward_kinematics({"output.rotZ": 0.1})
+
+
+def test_a_coupling_that_no_pose_could_honor_is_rejected_when_authored() -> None:
+    assembly = rack_and_pinion()
+
+    with pytest.raises(ValidationError, match=r"already follows 'turn\.rotZ'"):
+        assembly.couple("slide", "idler")
+    with pytest.raises(ValidationError, match="follow itself"):
+        assembly.couple("turn", "output")
+    with pytest.raises(ValidationError, match="unknown joint: 'crank'"):
+        assembly.couple("crank", "turn")
+
+    free = assembly.joint(
+        "free",
+        assembly.get_rigid_body("base").at(),
+        add_body(assembly, "puck").at(),
+        dofs=(JointDOF("transX"), JointDOF("transY")),
+    )
+    with pytest.raises(ValidationError, match="must name one DOF"):
+        assembly.couple(free, "turn")
+
+    # The pinion turns 3 rad each way, so a ratio of 0.02 would run the rack off its rail.
+    tight = RigidBodyAssembly("tight")
+    base = add_body(tight, "base")
+    turn = tight.joint(
+        "turn", base.at(), add_body(tight, "pinion").at(), dofs=JointDOF("rotZ", limits=(-3, 3))
+    )
+    slide = tight.joint(
+        "slide",
+        base.at(),
+        add_body(tight, "rack").at(),
+        dofs=JointDOF("transX", limits=(-0.04, 0.04)),
+    )
+    tight.couple(slide, turn, ratio=0.02)
+    with pytest.raises(ValidationError, match=r"over \[-0\.06, 0\.06\] but its limits are"):
+        tight.resolve()
+
+
+def test_a_follower_moves_with_a_driver_the_loop_solver_positions() -> None:
+    # A parallelogram linkage: posing the crank decides the other two tree joints.
+    assembly = RigidBodyAssembly("parallelogram")
+    ground, crank, coupler, rocker, needle = (
+        add_body(assembly, name) for name in ("ground", "crank", "coupler", "rocker", "needle")
+    )
+    revolute = JointDOF(JointAxis.ROT_Z)
+    tree = [
+        assembly.joint("ground_crank", ground.at(), crank.at(), dofs=revolute),
+        assembly.joint("crank_coupler", crank.at((0.0, 1.0, 0.0)), coupler.at(), dofs=revolute),
+        assembly.joint("coupler_rocker", coupler.at((1.0, 0.0, 0.0)), rocker.at(), dofs=revolute),
+        assembly.joint("dial", ground.at(), needle.at(), dofs=revolute),
+    ]
+    closing = assembly.joint(
+        "rocker_ground", rocker.at((0.0, -1.0, 0.0)), ground.at((1.0, 0.0, 0.0)), dofs=revolute
+    )
+    assembly.articulation("main", root=ground, joints=tree)
+    assembly.couple("dial", "coupler_rocker", ratio=2.0)
+
+    posed = assembly.resolve().forward_kinematics({"ground_crank.rotZ": 0.3})
+
+    solved = posed.dof_positions["coupler_rocker.rotZ"]
+    assert abs(solved) == pytest.approx(0.3, abs=1e-6)
+    assert posed.dof_positions["dial.rotZ"] == pytest.approx(2.0 * solved)
+
+    assembly.couple(closing, "ground_crank")
+    with pytest.raises(ValidationError, match="closes a loop and has no position of its own"):
+        assembly.resolve()

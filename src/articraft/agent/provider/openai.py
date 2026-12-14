@@ -10,6 +10,7 @@ from typing import Any
 import websockets
 from websockets.exceptions import WebSocketException
 
+from articraft.agent.provider._common import format_exception, token_count
 from articraft.errors import ModelError
 from articraft.settings import Settings, get_settings
 
@@ -32,16 +33,15 @@ class _ModelSpec:
     cache_write_price: float | None = None
 
 
-# Prices are USD per million tokens: input, cached input, output, cache write.
+# Prices are USD per million tokens: input, cached input, output, 30-minute cache write.
 # https://developers.openai.com/api/docs/pricing
 _MODELS = {
-    "gpt-6-astra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 10.0, 1.0, 50.0, 12.5),
-    "gpt-5.6-sol": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 4.0, 0.4, 20.0, 5.0),
-    "gpt-5.6-terra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 2.0, 0.2, 12.0, 2.5),
-    "gpt-5.6-luna": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 0.2, 0.02, 1.2, 0.25),
+    "gpt-6.3-astra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 8.0, 0.4, 40.0, 10.0),
+    "gpt-6.2-sol": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 2.0, 0.1, 10.0, 2.5),
+    "gpt-6.1-terra": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 1.0, 0.05, 5.0, 1.25),
+    "gpt-6-luna": _ModelSpec(_CODEX_CONTEXT_WINDOW_TOKENS, 0.1, 0.01, 0.5, 0.125),
 }
-_MODEL_ALIASES = {"gpt-5.6": "gpt-5.6-sol"}
-KNOWN_MODELS = tuple(sorted((*_MODELS, *_MODEL_ALIASES)))
+KNOWN_MODELS = tuple(sorted(_MODELS))
 
 
 class OpenAIModel:
@@ -66,36 +66,32 @@ class OpenAIModel:
     ) -> dict[str, Any]:
         """Query the OpenAI Responses API and return the completed text response."""
         new_items = self._new_input_items(messages)
-        previous_response_id = self._previous_response_id
-        if previous_response_id is None:
+        input_items = new_items
+        if self._previous_response_id is None and self._input_items:
             input_items = [*self._input_items, *new_items]
-        else:
-            input_items = new_items
-
-        request = self._request(messages, input_items, previous_response_id, tools)
-        fallback_request = self._request(
-            messages,
-            [*self._input_items, *new_items],
-            None,
-            tools,
-        )
-
-        response = await self._send_with_retries(request, fallback_request)
-        text = _response_text(response)
-        tool_calls = _response_tool_calls(response)
+        request = self._request(messages, input_items, self._previous_response_id, tools)
+        response = await self._send_with_retries(request)
+        output = _response_output(response)
+        text = _response_text(response, output)
+        tool_calls = _response_tool_calls(output)
         _raise_for_bad_status(response, text)
-        if not text and not tool_calls and not _response_has_reasoning(response):
+        if (
+            not text
+            and not tool_calls
+            and not any(item.get("type") == "reasoning" for item in output)
+        ):
             raise ModelError("OpenAI response did not contain output_text")
 
         self._input_items.extend(new_items)
-        self._input_items.extend(_response_output(response))
+        self._input_items.extend(output)
         self._previous_response_id = _response_id(response)
         self._last_message_count = len(messages)
+        usage = _response_token_usage(response)
         return {
             "text": text,
             "tool_calls": tool_calls,
-            "token_usage": _response_token_usage(response),
-            "cost": _response_cost(response),
+            "token_usage": usage,
+            "cost": _response_cost(response, usage),
             "response": response,
         }
 
@@ -108,14 +104,14 @@ class OpenAIModel:
         """Create a plain checkpoint without extending the active response chain."""
 
         input_items = [
-            _input_message(message, self.config.openai_model)
+            _input_message(message)
             for message in messages
             if "type" not in message and message["role"] != "system"
         ]
         request = self._request(messages, input_items, None, None)
         request["max_output_tokens"] = max_output_tokens
-        response = await self._send_with_retries(request, request)
-        text = _response_text(response)
+        response = await self._send_with_retries(request)
+        text = _response_text(response, _response_output(response))
         _raise_for_bad_status(response, text)
         if not text:
             raise ModelError("OpenAI summary response did not contain output_text")
@@ -126,14 +122,21 @@ class OpenAIModel:
         self._input_items.clear()
         self._previous_response_id = None
         self._last_message_count = 0
+        usage = _response_token_usage(response)
         return {
             "text": text,
-            "token_usage": _response_token_usage(response),
-            "cost": _response_cost(response),
+            "token_usage": usage,
+            "cost": _response_cost(response, usage),
         }
 
     async def close(self) -> None:
-        await self._close_websocket()
+        websocket = self._websocket
+        self._websocket = None
+        if websocket is not None:
+            try:
+                await websocket.close()
+            except Exception:
+                logger.debug("OpenAI websocket close failed", exc_info=True)
 
     def _request(
         self,
@@ -145,7 +148,7 @@ class OpenAIModel:
         request: dict[str, Any] = {
             "model": self.config.openai_model,
             "input": input_items,
-            "reasoning": {"effort": self.config.openai_reasoning_effort},
+            "reasoning": {"effort": self.config.reasoning_effort},
             "include": ["reasoning.encrypted_content"],
             "max_output_tokens": _MAX_OUTPUT_TOKENS,
             "store": False,
@@ -160,21 +163,17 @@ class OpenAIModel:
             request["instructions"] = instructions
         return request
 
-    async def _send_with_retries(
-        self,
-        request: dict[str, Any],
-        fallback_request: dict[str, Any],
-    ) -> dict[str, Any]:
+    async def _send_with_retries(self, request: dict[str, Any]) -> dict[str, Any]:
         for attempt in range(1, self.config.openai_max_attempts + 1):
             try:
                 return await asyncio.wait_for(
-                    self._send_with_fallback(request, fallback_request),
+                    self._send_with_fallback(request),
                     timeout=self.config.openai_request_timeout_seconds,
                 )
             except Exception as exc:
                 if attempt >= self.config.openai_max_attempts or not _should_retry(exc):
                     raise
-                await self._close_websocket()
+                await self.close()
                 delay = random.random() * min(
                     _RETRY_MAX_SECONDS,
                     _RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
@@ -184,43 +183,35 @@ class OpenAIModel:
                     attempt,
                     self.config.openai_max_attempts,
                     delay,
-                    _format_exception(exc),
+                    format_exception(exc),
                 )
                 await asyncio.sleep(delay)
         raise AssertionError("retry loop did not return or raise")
 
-    async def _send_with_fallback(
-        self,
-        request: dict[str, Any],
-        fallback_request: dict[str, Any],
-    ) -> dict[str, Any]:
+    async def _send_with_fallback(self, request: dict[str, Any]) -> dict[str, Any]:
         try:
             return await self._send_websocket(request)
         except _OpenAIWebSocketError as exc:
             if exc.code != "previous_response_not_found" or "previous_response_id" not in request:
                 raise
             logger.warning("OpenAI lost the previous response; resending the full conversation")
-            return await self._send_websocket(fallback_request, force_reconnect=True)
+            fallback = request.copy()
+            del fallback["previous_response_id"]
+            fallback["input"] = [*self._input_items, *request["input"]]
+            await self.close()
+            return await self._send_websocket(fallback)
 
-    async def _send_websocket(
-        self,
-        request: dict[str, Any],
-        *,
-        force_reconnect: bool = False,
-    ) -> dict[str, Any]:
-        websocket = await self._ensure_websocket(force_reconnect=force_reconnect)
+    async def _send_websocket(self, request: dict[str, Any]) -> dict[str, Any]:
+        websocket = await self._ensure_websocket()
         await websocket.send(json.dumps({"type": "response.create", **request}))
         return await _receive_websocket_response(websocket)
 
-    async def _ensure_websocket(self, *, force_reconnect: bool = False) -> Any:
-        if (
-            not force_reconnect
-            and self._websocket is not None
-            and not getattr(self._websocket, "closed", False)
-        ):
-            return self._websocket
+    async def _ensure_websocket(self) -> Any:
+        if self._websocket is not None:
+            if not getattr(self._websocket, "closed", False):
+                return self._websocket
+            await self.close()
 
-        await self._close_websocket()
         self._websocket = await websockets.connect(
             _WEBSOCKET_URL,
             additional_headers={"Authorization": f"Bearer {self.config.openai_api_key}"},
@@ -229,29 +220,21 @@ class OpenAIModel:
         )
         return self._websocket
 
-    async def _close_websocket(self) -> None:
-        websocket = self._websocket
-        self._websocket = None
-        if websocket is not None:
-            try:
-                await websocket.close()
-            except Exception:
-                logger.debug("OpenAI websocket close failed", exc_info=True)
-
     def _new_input_items(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         new_items: list[dict[str, Any]] = []
         for message in messages[self._last_message_count :]:
             if "type" in message:
-                new_items.append(_normalize_image_details(message, self.config.openai_model))
+                # `is_error` is our own mark. This API reads a failure from the text.
+                new_items.append({k: v for k, v in message.items() if k != "is_error"})
                 continue
             if message["role"] == "system":
                 continue
             if self._previous_response_id is not None and message["role"] == "assistant":
                 continue
             if message["role"] == "assistant":
-                new_items.extend(_input_assistant_items(message, self.config.openai_model))
+                new_items.extend(_input_assistant_items(message))
             else:
-                new_items.append(_input_message(message, self.config.openai_model))
+                new_items.append(_input_message(message))
         return new_items
 
 
@@ -263,7 +246,7 @@ async def _receive_websocket_response(websocket: Any) -> dict[str, Any]:
         event = json.loads(raw)
         event_type = event.get("type")
 
-        if event_type == "error":
+        if event_type in {"error", "response.failed"}:
             raise _OpenAIWebSocketError.from_event(event)
         if event_type in {"response.completed", "response.incomplete"}:
             response = event.get("response")
@@ -273,8 +256,6 @@ async def _receive_websocket_response(websocket: Any) -> dict[str, Any]:
                     message=f"{event_type} did not include a response object",
                 )
             return response
-        if event_type == "response.failed":
-            raise _OpenAIWebSocketError.from_event(event)
 
 
 class _OpenAIWebSocketError(ModelError):
@@ -304,19 +285,13 @@ class _OpenAIWebSocketError(ModelError):
 
 
 def _should_retry(exc: BaseException) -> bool:
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, OSError, WebSocketException)):
-        status = _http_status(exc)
-        return status is None or _is_transient_status(status)
-
     status = _http_status(exc)
     if status is not None:
         return _is_transient_status(status)
 
-    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+    if isinstance(exc, (OSError, WebSocketException, json.JSONDecodeError, UnicodeDecodeError)):
         return True
     if isinstance(exc, _OpenAIWebSocketError):
-        if exc.code == "previous_response_not_found":
-            return False
         return exc.code in {
             "internal_error",
             "missing_response",
@@ -341,11 +316,6 @@ def _is_transient_status(status: int) -> bool:
     return status in {408, 409, 425, 429} or status >= 500
 
 
-def _format_exception(exc: BaseException) -> str:
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message or repr(exc)}"
-
-
 def _instructions(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(
         _message_text(message)
@@ -354,20 +324,17 @@ def _instructions(messages: list[dict[str, Any]]) -> str:
     )
 
 
-def _input_message(message: dict[str, Any], model: str) -> dict[str, Any]:
+def _input_message(message: dict[str, Any]) -> dict[str, Any]:
     content = message["content"]
     if not isinstance(content, str | list):
         raise TypeError("OpenAIModel message content must be a string or list")
-    return {
-        "role": message["role"],
-        "content": _normalize_image_details(content, model),
-    }
+    return {"role": message["role"], "content": content}
 
 
-def _input_assistant_items(message: dict[str, Any], model: str) -> list[dict[str, Any]]:
+def _input_assistant_items(message: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     if message.get("content"):
-        items.append(_input_message(message, model))
+        items.append(_input_message(message))
     for call in message.get("tool_calls") or []:
         if not isinstance(call, dict):
             continue
@@ -385,27 +352,6 @@ def _input_assistant_items(message: dict[str, Any], model: str) -> list[dict[str
             }
         )
     return items
-
-
-def _normalize_image_details(value: Any, model: str) -> Any:
-    if isinstance(value, list):
-        return [_normalize_image_details(item, model) for item in value]
-    if not isinstance(value, dict):
-        return value
-    item = {key: _normalize_image_details(child, model) for key, child in value.items()}
-    if (
-        item.get("type") == "input_image"
-        and item.get("detail") == "original"
-        and _is_compact_model(model)
-    ):
-        item["detail"] = "high"
-    return item
-
-
-def _is_compact_model(model: str) -> bool:
-    return any(
-        model == name or model.startswith(f"{name}-") for name in ("gpt-5.4-mini", "gpt-5.4-nano")
-    )
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -427,13 +373,13 @@ def _response_output(response: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in output if isinstance(item, dict)]
 
 
-def _response_text(response: dict[str, Any]) -> str:
+def _response_text(response: dict[str, Any], output: list[dict[str, Any]]) -> str:
     output_text = response.get("output_text")
     if isinstance(output_text, str):
         return output_text
 
     parts: list[str] = []
-    for item in _response_output(response):
+    for item in output:
         if item.get("type") != "message":
             continue
         content = item.get("content")
@@ -447,9 +393,9 @@ def _response_text(response: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def _response_tool_calls(response: dict[str, Any]) -> list[dict[str, Any]]:
+def _response_tool_calls(output: list[dict[str, Any]]) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
-    for item in _response_output(response):
+    for item in output:
         if item.get("type") != "function_call":
             continue
         calls.append(
@@ -462,13 +408,8 @@ def _response_tool_calls(response: dict[str, Any]) -> list[dict[str, Any]]:
     return calls
 
 
-def _response_has_reasoning(response: dict[str, Any]) -> bool:
-    return any(item.get("type") == "reasoning" for item in _response_output(response))
-
-
-def _response_cost(response: dict[str, Any]) -> float:
-    spec = _model_spec(str(response.get("model") or ""))
-    usage = _response_token_usage(response)
+def _response_cost(response: dict[str, Any], usage: dict[str, int]) -> float:
+    spec = _MODELS.get(str(response.get("model") or ""))
     if not usage or spec is None:
         return 0.0
 
@@ -495,35 +436,23 @@ def _response_token_usage(response: dict[str, Any]) -> dict[str, int]:
         return {}
 
     details = usage.get("input_tokens_details")
-    cached_tokens = _int(details.get("cached_tokens")) if isinstance(details, dict) else 0
-    cache_write_tokens = _int(details.get("cache_write_tokens")) if isinstance(details, dict) else 0
-    input_tokens = _int(usage.get("input_tokens"))
-    output_tokens = _int(usage.get("output_tokens"))
-    total_tokens = _int(usage.get("total_tokens")) or input_tokens + output_tokens
+    if not isinstance(details, dict):
+        details = {}
+    input_tokens = token_count(usage, "input_tokens")
+    output_tokens = token_count(usage, "output_tokens")
+    total_tokens = token_count(usage, "total_tokens") or input_tokens + output_tokens
     return {
         "input_tokens": input_tokens,
-        "cached_input_tokens": cached_tokens,
-        "cache_write_tokens": cache_write_tokens,
+        "cached_input_tokens": token_count(details, "cached_tokens"),
+        "cache_write_tokens": token_count(details, "cache_write_tokens"),
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
     }
 
 
-def _model_spec(model: str) -> _ModelSpec | None:
-    model = _MODEL_ALIASES.get(model, model)
-    return _MODELS.get(model)
-
-
 def context_window_tokens_for(model: str) -> int | None:
-    spec = _model_spec(model)
+    spec = _MODELS.get(model)
     return spec.context_window_tokens if spec is not None else None
-
-
-def _int(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _raise_for_bad_status(response: dict[str, Any], text: str) -> None:

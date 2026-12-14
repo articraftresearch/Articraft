@@ -215,3 +215,26 @@ def test_multi_dof_joint_uses_generic_usd_joint_and_per_axis_limit_apis(
     assert limited.GetHighAttr().Get() == pytest.approx(0.3)
     assert locked.GetLowAttr().Get() > locked.GetHighAttr().Get()
     assert not prim.HasAPI(UsdPhysics.LimitAPI, "rotZ")
+
+
+def test_a_coupling_is_exported_on_the_follower_dof(tmp_path: Path) -> None:
+    assembly = RigidBodyAssembly("press")
+    base = body(assembly, "base")
+    turn = assembly.joint("turn", base.at(), body(assembly, "pinion").at(), dofs=JointDOF("rotZ"))
+    slide = assembly.joint("slide", base.at(), body(assembly, "rack").at(), dofs=JointDOF("transX"))
+    assembly.couple(slide, turn, ratio=0.01)
+
+    exported = export_assembly(assembly, tmp_path)
+
+    stage = open_stage(Path(exported.usdz))
+    joints = {
+        prim.GetName(): json.loads(prim.GetAttribute("articraft:dofs").Get())
+        for prim in stage.Traverse()
+        if prim.GetAttribute("articraft:dofs")
+    }
+    assert joints == {
+        "turn": [{"axis": "rotZ", "limits": None}],
+        "slide": [
+            {"axis": "transX", "limits": None, "follows": {"dof": "turn.rotZ", "ratio": 0.01}}
+        ],
+    }

@@ -259,3 +259,10 @@ def test_cli_accepts_atlascloud_and_reports_its_missing_key(monkeypatch) -> None
     result = CliRunner().invoke(cli, ["generate", "--provider", "atlascloud", "test object"])
     assert result.exit_code != 0
     assert "ATLASCLOUD_API_KEY" in result.output
+
+
+def test_image_gen_is_rejected_for_atlascloud() -> None:
+    with pytest.raises(ValueError, match="inspect images"):
+        api._resolved_settings(
+            Settings(provider="atlascloud", openai_api_key="test"), image_gen=True
+        )

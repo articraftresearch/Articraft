@@ -25,6 +25,7 @@ from articraft.settings import Settings, get_settings
         ("openai", "gpt-future-preview", "openai_model"),
         ("gemini", "gemini-future-preview", "gemini_model"),
         ("anthropic", "claude-future-preview", "anthropic_model"),
+        ("openrouter", "vendor/model", "openrouter_model"),
     ],
 )
 def test_resolved_settings_routes_model_to_selected_provider(
@@ -37,6 +38,17 @@ def test_resolved_settings_routes_model_to_selected_provider(
     assert settings.provider == provider
     assert getattr(settings, field) == model
     assert settings.selected_model == model
+
+
+def test_model_override_uses_the_configured_provider_and_keeps_other_settings() -> None:
+    base = Settings(provider="gemini", gemini_model="original", physics_enabled=True)
+
+    settings = api._resolved_settings(base, model="replacement")
+
+    assert settings.selected_model == "replacement"
+    assert settings.openai_model == base.openai_model
+    assert settings.physics_enabled
+    assert base.selected_model == "original"
 
 
 def test_resolved_settings_validates_overrides(tmp_path: Path) -> None:
@@ -134,7 +146,7 @@ def test_generate_routes_inputs_and_returns_typed_paths(monkeypatch, tmp_path: P
     result = articraft.generate(
         "a fan",
         provider="anthropic",
-        model="claude-opus-5",
+        model="claude-opus-5-5",
         image=image,
         output_dir=tmp_path / "runs",
         on_event=seen.append,
@@ -152,7 +164,7 @@ def test_generate_routes_inputs_and_returns_typed_paths(monkeypatch, tmp_path: P
     assert result.token_usage == {"input_tokens": 10}
     assert result.compile_report == {"shapes": 3}
     assert captured["settings"].provider == "anthropic"
-    assert captured["settings"].anthropic_model == "claude-opus-5"
+    assert captured["settings"].anthropic_model == "claude-opus-5-5"
     assert captured["settings"].output_dir == tmp_path / "runs"
     assert captured["env_kwargs"] == {
         "output_dir": tmp_path / "runs",

@@ -21,10 +21,10 @@ from typing import Any, Literal, cast, get_args
 from articraft.agent import Agent, events
 from articraft.agent.provider import create_model
 from articraft.agent.provider.anthropic import anthropic_api_key_value
+from articraft.agent.provider.openai_images import OpenAIImages
 from articraft.agent.workspace import LocalWorkspace
-from articraft.settings import Settings, get_settings
+from articraft.settings import Provider, Settings, get_settings
 
-Provider = Literal["openai", "gemini", "anthropic", "openrouter", "atlascloud"]
 GenerationStatus = Literal["success", "error"]
 Event = events.Event
 EventHandler = Callable[[Event], None]
@@ -62,6 +62,8 @@ def generate(
     provider: Provider | None = None,
     model: str | None = None,
     image: Path | str | None = None,
+    image_gen: bool = False,
+    image_model: str | None = None,
     output_dir: Path | str | None = None,
     on_event: EventHandler | None = None,
 ) -> GenerationResult:
@@ -88,6 +90,8 @@ def generate(
             provider=provider,
             model=model,
             image=image,
+            image_gen=image_gen,
+            image_model=image_model,
             output_dir=output_dir,
             on_event=on_event,
         )
@@ -100,6 +104,8 @@ async def generate_async(
     provider: Provider | None = None,
     model: str | None = None,
     image: Path | str | None = None,
+    image_gen: bool = False,
+    image_model: str | None = None,
     output_dir: Path | str | None = None,
     on_event: EventHandler | None = None,
 ) -> GenerationResult:
@@ -111,30 +117,6 @@ async def generate_async(
     background thread. ``on_event`` runs on the current event loop and must not
     block it.
     """
-    settings, image_path = _resolve_request(
-        prompt,
-        provider=provider,
-        model=model,
-        image=image,
-        output_dir=output_dir,
-    )
-    payload = await _run_generation(
-        settings,
-        prompt,
-        image_path=image_path,
-        on_event=on_event,
-    )
-    return _result_from_payload(payload)
-
-
-def _resolve_request(
-    prompt: str,
-    *,
-    provider: Provider | None,
-    model: str | None,
-    image: Path | str | None,
-    output_dir: Path | str | None,
-) -> tuple[Settings, Path | None]:
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
 
@@ -142,6 +124,8 @@ def _resolve_request(
         get_settings(),
         provider=provider,
         model=model,
+        image_gen=image_gen,
+        image_model=image_model,
         output_dir=Path(output_dir) if output_dir is not None else None,
     )
     if missing := _missing_provider_settings(settings):
@@ -150,7 +134,9 @@ def _resolve_request(
     image_path = Path(image) if image is not None else None
     if image_path is not None and not image_path.is_file():
         raise FileNotFoundError(f"reference image not found: {image_path}")
-    return settings, image_path
+
+    payload = await _run_generation(settings, prompt, image_path=image_path, on_event=on_event)
+    return _result_from_payload(payload)
 
 
 def _resolved_settings(
@@ -162,6 +148,8 @@ def _resolved_settings(
     effort: str | None = None,
     compile_timeout: float | None = None,
     physics: bool = False,
+    image_gen: bool = False,
+    image_model: str | None = None,
 ) -> Settings:
     """Apply validated CLI or API overrides to ``base``."""
     if provider is not None and provider not in _PROVIDERS:
@@ -169,32 +157,26 @@ def _resolved_settings(
             f"unsupported provider: {provider}. Supported providers: {', '.join(_PROVIDERS)}"
         )
 
-    selected_provider = provider or base.provider
-    updates: dict[str, Any] = {
-        key: value
-        for key, value in (
-            ("provider", provider),
-            ("output_dir", output_dir),
-            ("openai_reasoning_effort", effort),
-            ("compile_timeout_seconds", compile_timeout),
-            # The CLI flag only turns the lane on; leaving it off preserves
-            # the environment or .env setting.
-            ("physics_enabled", True if physics else None),
-        )
-        if value is not None
-    }
-    if model is not None:
-        model_key = {
-            "anthropic": "anthropic_model",
-            "gemini": "gemini_model",
-            "openai": "openai_model",
-            "openrouter": "openrouter_model",
-            "atlascloud": "atlascloud_model",
-        }[selected_provider]
-        updates[model_key] = model
-
     values = base.model_dump()
-    values.update(updates)
+    if provider is not None:
+        values["provider"] = provider
+    if model is not None:
+        values[f"{provider or base.provider}_model"] = model
+    if image_gen and values["provider"] in {"openrouter", "atlascloud"}:
+        raise ValueError("--image-gen requires a provider that can inspect images")
+    if image_gen and not (base.openai_api_key or "").strip():
+        raise ValueError("--image-gen requires OPENAI_API_KEY")
+    values["image_gen"] = image_gen
+    if image_model is not None:
+        values["image_model"] = image_model
+    if output_dir is not None:
+        values["output_dir"] = output_dir
+    if effort is not None:
+        values["reasoning_effort"] = effort
+    if compile_timeout is not None:
+        values["compile_timeout_seconds"] = compile_timeout
+    if physics:
+        values["physics_enabled"] = True
     return Settings.model_validate(values)
 
 
@@ -235,6 +217,8 @@ async def _run_generation(
     )
     model_client = create_model(settings)
     agent_kwargs: dict[str, Any] = {"max_turns": settings.max_turns}
+    if settings.image_gen:
+        agent_kwargs["image_generator"] = OpenAIImages(settings)
     if on_event is not None:
         agent_kwargs["on_event"] = on_event
     return await Agent(model_client, workspace, **agent_kwargs).run(prompt, image_path=image_path)

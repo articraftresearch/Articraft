@@ -32,7 +32,15 @@ class Compaction:
                 "inspected_images": self.inspected_images,
             },
         }
-        return [*messages[:STATIC_MESSAGE_COUNT], checkpoint, *self.recent_messages]
+        # Mark the turns kept from before the checkpoint: a provider that binds reasoning
+        # to the transcript that produced it replays these turns without it.
+        recent = [
+            {**message, "before_checkpoint": True}
+            if message.get("role") == "assistant"
+            else message
+            for message in self.recent_messages
+        ]
+        return [*messages[:STATIC_MESSAGE_COUNT], checkpoint, *recent]
 
     def record(self, summary: str, usage: dict[str, int]) -> dict[str, Any]:
         return {
@@ -230,7 +238,7 @@ def _tracked_paths(messages: list[dict[str, Any]]) -> tuple[list[str], list[str]
             path = _arguments(call).get("path")
             if not isinstance(path, str) or not path:
                 continue
-            if call.get("name") in {"write", "edit"}:
+            if call.get("name") in {"write", "edit", "generate_image"}:
                 modified.add(path)
             elif call.get("name") == "view_image":
                 inspected.add(path)

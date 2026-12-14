@@ -117,11 +117,15 @@ def test_model_query_tool_outputs_parses_only_tool_results() -> None:
         turn=1,
         messages=[
             {"role": "assistant", "content": "working"},
-            {"type": "function_call_output", "output": '{"result": {"path": "main.py"}}'},
+            {"type": "function_call_output", "output": "Wrote main.py (4 bytes)."},
+            {
+                "type": "function_call_output",
+                "output": [{"type": "input_text", "text": "view.png"}, {"type": "input_image"}],
+            },
         ],
         tools=[],
     )
-    assert query.tool_outputs() == [{"result": {"path": "main.py"}}]
+    assert query.tool_outputs() == ["Wrote main.py (4 bytes).", "view.png"]
 
 
 def test_tool_call_ids_are_unique_and_explicit_ids_win() -> None:
@@ -162,7 +166,7 @@ def test_model_identity_is_configurable() -> None:
         context_window_tokens=1234,
     )
     assert model.config.openai_model == "gpt-custom"
-    assert model.config.openai_reasoning_effort == "minimal"
+    assert model.config.reasoning_effort == "minimal"
     assert model.context_window_tokens == 1234
 
 
@@ -426,7 +430,7 @@ def test_run_scenario_returns_deep_artifacts(tmp_path: Path) -> None:
     finished = artifacts.recorder.finished
     assert finished is not None
     assert finished.status == "success"
-    assert artifacts.tool_outputs()[0]["result"]["path"] == "main.py"
+    assert artifacts.tool_outputs()[0].startswith("Wrote main.py (")
     assert isinstance(artifacts.model, ScriptedModel)
     assert artifacts.model.queries[-1].turn == 3
 
@@ -434,7 +438,7 @@ def test_run_scenario_returns_deep_artifacts(tmp_path: Path) -> None:
 def test_reactive_steps_can_assert_on_tool_outputs(tmp_path: Path) -> None:
     def check_write(query: ModelQuery) -> Response:
         outputs = query.tool_outputs()
-        assert outputs[-1]["result"]["path"] == "main.py"
+        assert outputs[-1].startswith("Wrote main.py (")
         return calls(tool_call("compile"))
 
     artifacts = run_scenario(
@@ -494,8 +498,9 @@ def test_compile_success_tool_mints_a_usdz_and_marks_freshness(tmp_path: Path) -
 
     result = run(compile_success_tool().run(context, {}))
 
-    assert result["status"] == "success"
-    assert Path(result["usdz"]).is_file()
+    assert result == "status=success"
+    assert context.successful_compile_result is not None
+    assert Path(context.successful_compile_result["usdz"]).is_file()
     assert context.refresh_compile_freshness()
 
 

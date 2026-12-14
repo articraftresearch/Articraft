@@ -26,6 +26,7 @@ MuJoCo is an optional dependency. Install it with ``uv sync --group sim``.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -212,6 +213,10 @@ class _Joint:
         ...,
     ] = ()
     """Further free axes on a D6 joint, as (kind, axis, axis_in_parent, lower, upper)."""
+    dof_id: str = ""
+    """The authored DOF id of a single-axis joint, which is how a coupling names it."""
+    flipped: bool = False
+    """Swapped by ``orient_tree``, so its value runs against the authored one."""
 
 
 @dataclass
@@ -223,6 +228,8 @@ class _Scene:
     articulation_root: str | None = None
     world_joints: list[str] = field(default_factory=list)
     """Joints anchored to WORLD, which this translator cannot express yet."""
+    couplings: list[tuple[str, str, float]] = field(default_factory=list)
+    """Authored couplings as (follower DOF id, driver DOF id, ratio)."""
 
     @property
     def tree_joints(self) -> list[_Joint]:
@@ -242,6 +249,7 @@ class _Scene:
         edges = [(joint.parent, joint.child) for joint in joints]
         for index in reversed_tree_edges(edges, roots):
             joint = joints[index]
+            joint.flipped = True
             joint.parent, joint.child = joint.child, joint.parent
             joint.anchor, joint.parent_anchor = joint.parent_anchor, joint.anchor
             # MJCF wants the axis in the child body's frame. After the
@@ -695,6 +703,28 @@ def _build_spec(usdz: Path) -> Any:
             # exactly that, anchored on the parent side of the pin.
             equality.type = mujoco.mjtEq.mjEQ_CONNECT  # pyright: ignore[reportAttributeAccessIssue]
             equality.data[0:3] = joint.parent_anchor
+
+    single_axis = {joint.dof_id: joint for joint in scene.tree_joints if joint.dof_id}
+    for follower_id, driver_id, ratio in scene.couplings:
+        follower, driver = single_axis.get(follower_id), single_axis.get(driver_id)
+        if follower is None or driver is None or follower.flipped != driver.flipped:
+            raise SimulationCapabilityError(
+                "MuJoCo translation couples only single-axis joints authored in the same "
+                f"direction along the tree; simulating {follower_id!r} uncoupled from "
+                f"{driver_id!r} would let it swing free"
+            )
+        # A joint equality holds joint1 at a polynomial of joint2, measured from
+        # the rest pose. A coupling is the line through zero with the ratio as slope.
+        equality = spec.add_equality()
+        equality.name = f"{follower.name}_follows_{driver.name}"
+        equality.type = mujoco.mjtEq.mjEQ_JOINT  # pyright: ignore[reportAttributeAccessIssue]
+        equality.objtype = mujoco.mjtObj.mjOBJ_JOINT
+        equality.name1 = follower.name
+        equality.name2 = driver.name
+        equality.solref = [0.004, 1.0]
+        equality.solimp = [0.99, 0.999, 0.0001, 0.5, 2.0]
+        equality.data[:] = 0.0
+        equality.data[1] = ratio
     return spec
 
 
@@ -814,6 +844,17 @@ def _read_scene(stage: Usd.Stage) -> _Scene:
             free = _general_joint_axes(prim)
             # every axis locked is a fixed joint by another name
             kind = free[0][0] if free else None
+        authored_name = str(_attr(prim, "articraft:name", prim.GetName()))
+        dofs = json.loads(str(_attr(prim, "articraft:dofs", "[]")))
+        scene.couplings += [
+            (
+                f"{authored_name}.{dof['axis']}",
+                str(dof["follows"]["dof"]),
+                float(dof["follows"]["ratio"]),
+            )
+            for dof in dofs
+            if dof.get("follows")
+        ]
         bodies = [prim.GetRelationship(f"physics:body{index}").GetTargets() for index in (0, 1)]
         if not all(bodies):
             # A joint to WORLD has one empty body rel. MuJoCo could anchor
@@ -835,6 +876,7 @@ def _read_scene(stage: Usd.Stage) -> _Scene:
                 parent_anchor=_triple(_attr(prim, "physics:localPos0", (0.0, 0.0, 0.0))),
                 axis_in_parent=(free[0][2] if free else _joint_axis(prim, "physics:localRot0")),
                 extra_axes=tuple(free[1:]),
+                dof_id=f"{authored_name}.{dofs[0]['axis']}" if len(dofs) == 1 else "",
             )
         )
     scene.orient_tree()

@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any, cast
 
 import pytest
+from harness import run
 
 from articraft.agent import ContextSummarizer
 from articraft.agent.provider.openai import OpenAIModel, context_window_tokens_for
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_MAX_TURNS, DEFAULT_OPENAI_MODEL, Settings, get_settings
-
-
-def run(awaitable):
-    return asyncio.get_event_loop().run_until_complete(awaitable)
 
 
 def response_event(
@@ -83,7 +79,7 @@ def patch_websocket(monkeypatch: pytest.MonkeyPatch, socket: FakeWebSocket) -> N
 
 def openai_model(**kwargs: Any) -> OpenAIModel:
     kwargs.setdefault("openai_model", DEFAULT_OPENAI_MODEL)
-    kwargs.setdefault("openai_reasoning_effort", "high")
+    kwargs.setdefault("reasoning_effort", "high")
     return OpenAIModel(Settings(openai_api_key="sk-test", **kwargs))
 
 
@@ -104,7 +100,7 @@ def test_openai_model_uses_websocket(monkeypatch: pytest.MonkeyPatch) -> None:
     assert socket.sent == [
         {
             "type": "response.create",
-            "model": "gpt-6-astra",
+            "model": "gpt-6.3-astra",
             "input": [{"role": "user", "content": "build a hinge"}],
             "reasoning": {"effort": "high"},
             "include": ["reasoning.encrypted_content"],
@@ -191,7 +187,7 @@ def test_openai_model_returns_estimated_cost(monkeypatch: pytest.MonkeyPatch) ->
 
     result = run(openai_model().query([{"role": "user", "content": "build"}]))
 
-    assert result["cost"] == 0.0101
+    assert result["cost"] == 0.00804
     assert result["token_usage"] == {
         "input_tokens": 1_000,
         "cached_input_tokens": 100,
@@ -204,11 +200,10 @@ def test_openai_model_returns_estimated_cost(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     ("model_name", "expected_cost"),
     [
-        ("gpt-6-astra", 0.0106),
-        ("gpt-5.6-sol", 0.00424),
-        ("gpt-5.6", 0.00424),
-        ("gpt-5.6-terra", 0.00216),
-        ("gpt-5.6-luna", 0.000216),
+        ("gpt-6.3-astra", 0.00844),
+        ("gpt-6.2-sol", 0.00211),
+        ("gpt-6.1-terra", 0.001055),
+        ("gpt-6-luna", 0.000106),
     ],
 )
 def test_openai_model_returns_estimated_cost_with_cache_writes(
@@ -251,17 +246,16 @@ def test_openai_model_returns_estimated_cost_with_cache_writes(
 
 def test_openai_model_exposes_context_window() -> None:
     model = openai_model()
-    assert model.config.openai_model == "gpt-6-astra"
+    assert model.config.openai_model == "gpt-6.3-astra"
     assert isinstance(model, ContextSummarizer)
     assert DEFAULT_MAX_TURNS == 100
     assert model.context_window_tokens == 272_000
-    assert context_window_tokens_for("gpt-6-astra") == 272_000
-    assert context_window_tokens_for("gpt-5.6-sol") == 272_000
-    assert context_window_tokens_for("gpt-5.6") == 272_000
-    assert context_window_tokens_for("gpt-5.6-terra") == 272_000
-    assert context_window_tokens_for("gpt-5.6-luna") == 272_000
-    assert context_window_tokens_for("gpt-5.5-2026-04-23") is None
-    assert context_window_tokens_for("gpt-5.6-sol-unknown-snapshot") is None
+    assert context_window_tokens_for("gpt-6.3-astra") == 272_000
+    assert context_window_tokens_for("gpt-6.2-sol") == 272_000
+    assert context_window_tokens_for("gpt-6.1-terra") == 272_000
+    assert context_window_tokens_for("gpt-6-luna") == 272_000
+    assert context_window_tokens_for("gpt-6-astra") is None
+    assert context_window_tokens_for("gpt-6.2-sol-unknown-snapshot") is None
     assert context_window_tokens_for("gpt-test") is None
 
 
@@ -327,7 +321,7 @@ def test_openai_summary_resets_incremental_context(
             "output_tokens": 20,
             "total_tokens": 120,
         },
-        "cost": 0.002,
+        "cost": 0.0016,
     }
     assert socket.sent[1]["input"] == [{"role": "user", "content": "old work"}]
     assert socket.sent[1]["instructions"] == "summarize the work"
@@ -380,14 +374,20 @@ def test_openai_model_sends_function_call_outputs_with_previous_response(
     messages.extend(
         [
             {"role": "assistant", "content": "", "tool_calls": []},
-            {"type": "function_call_output", "call_id": "call_1", "output": '{"ok": true}'},
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "Error: write failed",
+                "is_error": True,
+            },
         ]
     )
     run(model.query(messages, tools=[]))
 
     assert socket.sent[1]["previous_response_id"] == "resp_1"
+    # The error mark is ours. This API has no field for it and reads the text.
     assert socket.sent[1]["input"] == [
-        {"type": "function_call_output", "call_id": "call_1", "output": '{"ok": true}'}
+        {"type": "function_call_output", "call_id": "call_1", "output": "Error: write failed"}
     ]
 
 
@@ -412,7 +412,7 @@ def test_openai_model_sends_typed_image_tool_output(
         ]
     )
     patch_websocket(monkeypatch, socket)
-    model = openai_model(openai_model="gpt-5.4-mini")
+    model = openai_model()
     messages: list[dict[str, Any]] = [{"role": "user", "content": "inspect"}]
 
     run(model.query(messages, tools=[]))
@@ -437,8 +437,7 @@ def test_openai_model_sends_typed_image_tool_output(
     run(model.query(messages, tools=[]))
 
     assert socket.sent[1]["previous_response_id"] == "resp_1"
-    sent_output = cast(list[dict[str, Any]], socket.sent[1]["input"])[0]
-    assert sent_output["output"][1]["detail"] == "high"
+    assert cast(list[dict[str, Any]], socket.sent[1]["input"]) == [image_output]
 
 
 def test_openai_model_uses_incremental_websocket_inputs(
@@ -666,7 +665,10 @@ def test_openai_model_resends_full_context_when_previous_response_is_lost(
 
     monkeypatch.setattr("articraft.agent.provider.openai.websockets.connect", connect)
     model = openai_model()
-    messages = [{"role": "user", "content": "first question"}]
+    messages = [
+        {"role": "system", "content": "Answer both questions"},
+        {"role": "user", "content": "first question"},
+    ]
 
     run(model.query(messages))
     messages.extend(
@@ -675,12 +677,16 @@ def test_openai_model_resends_full_context_when_previous_response_is_lost(
             {"role": "user", "content": "second question"},
         ]
     )
-    result = run(model.query(messages))
+    tools = [{"type": "function", "name": "read"}]
+    result = run(model.query(messages, tools=tools))
 
     assert result["text"] == "second"
     assert first.closed is True
     assert first.sent[1]["previous_response_id"] == "resp_1"
+    assert first.sent[1]["input"] == [{"role": "user", "content": "second question"}]
     assert "previous_response_id" not in second.sent[0]
+    assert second.sent[0]["instructions"] == "Answer both questions"
+    assert second.sent[0]["tools"] == tools
     assert second.sent[0]["input"] == [
         {"role": "user", "content": "first question"},
         {

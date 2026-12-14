@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
+from articraft.agent.provider._common import (
+    assistant_blocks,
+    format_exception,
+    response_value,
+    system_instructions,
+    token_count,
+)
 from articraft.errors import ModelError
 from articraft.settings import DEFAULT_GEMINI_MODEL, Settings, get_settings
 
-_LONG_CONTEXT_THRESHOLD_TOKENS = 200_000
 # These models have a 1M API window; use the same conservative working budget as Codex.
 _AGENT_CONTEXT_WINDOW_TOKENS = 272_000
 
@@ -18,14 +25,19 @@ class _ModelSpec:
     input_price: float
     cached_input_price: float
     output_price: float
-    long_context_prices: tuple[float, float, float] | None = None
 
 
-# Prices are USD per million tokens for the Gemini Developer API Standard tier.
+# Prices are USD per million tokens for the Gemini Developer API Standard tier:
+# input, cached input, output. https://aistudio.google.com/docs/pricing
 _MODELS = {
-    "gemini-3.6-flash": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 1.50, 0.15, 7.50),
-    "gemini-3.5-flash-lite": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 0.30, 0.03, 2.50),
+    "gemini-4-carbon": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 4.00, 0.20, 20.00),
+    "gemini-4-neon": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 3.00, 0.15, 15.00),
+    "gemini-4-hydrogen": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 1.50, 0.075, 7.50),
+    "gemini-3.8-flash": _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 0.75, 0.075, 3.75),
 }
+# Gemini 3.8 Flash leaves its introductory prices on this date.
+_FLASH_STANDARD_PRICING_START = date(2027, 1, 1)
+_FLASH_STANDARD_SPEC = _ModelSpec(_AGENT_CONTEXT_WINDOW_TOKENS, 1.50, 0.15, 7.50)
 KNOWN_MODELS = tuple(sorted(_MODELS))
 
 
@@ -49,14 +61,15 @@ class GeminiModel:
             response = await self._client_or_create().aio.interactions.create(
                 model=self.config.gemini_model,
                 input=_input_steps(messages),
-                system_instruction=_instructions(messages) or None,
+                system_instruction=system_instructions(messages, "Gemini") or None,
                 tools=_tools(tools or []) or None,
+                generation_config={"thinking_level": self.config.reasoning_effort},
                 store=False,
             )
         except ModelError:
             raise
         except Exception as exc:
-            raise ModelError(f"Gemini request failed: {_format_exception(exc)}") from exc
+            raise ModelError(f"Gemini request failed: {format_exception(exc)}") from exc
 
         response_steps = _response_steps(response)
         text = _response_text(response_steps)
@@ -86,13 +99,13 @@ class GeminiModel:
             response = await self._client_or_create().aio.interactions.create(
                 model=self.config.gemini_model,
                 input=_input_steps(messages),
-                system_instruction=_instructions(messages) or None,
+                system_instruction=system_instructions(messages, "Gemini") or None,
                 tools=None,
                 generation_config={"max_output_tokens": max_output_tokens},
                 store=False,
             )
         except Exception as exc:
-            raise ModelError(f"Gemini summary request failed: {_format_exception(exc)}") from exc
+            raise ModelError(f"Gemini summary request failed: {format_exception(exc)}") from exc
 
         response_steps = _response_steps(response)
         text = _response_text(response_steps)
@@ -134,21 +147,6 @@ class GeminiModel:
         return self._client
 
 
-def _instructions(messages: list[dict[str, Any]]) -> str:
-    return "\n\n".join(
-        _message_text(message)
-        for message in messages
-        if "type" not in message and message.get("role") == "system"
-    )
-
-
-def _message_text(message: dict[str, Any]) -> str:
-    content = message.get("content", "")
-    if not isinstance(content, str):
-        raise TypeError("GeminiModel messages must use string content")
-    return content
-
-
 def _input_steps(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     tool_names: dict[str, str] = {}
@@ -165,25 +163,18 @@ def _input_steps(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "call_id": call_id,
                 "result": _function_result_content(output),
             }
-            if _function_result_is_error(output):
+            if message.get("is_error"):
                 result["is_error"] = True
             steps.append(result)
         elif message.get("role") == "user":
             steps.append({"type": "user_input", "content": _user_content(message)})
         elif message.get("role") == "assistant":
-            assistant_steps = _assistant_steps(message)
+            assistant_steps = assistant_blocks(message, "Gemini")
             steps.extend(assistant_steps)
             for step in assistant_steps:
                 if step.get("type") == "function_call":
                     tool_names[str(step.get("id") or "")] = str(step.get("name") or "")
     return steps
-
-
-def _assistant_steps(message: dict[str, Any]) -> list[dict[str, Any]]:
-    provider_content = message.get("provider_content")
-    if not isinstance(provider_content, list):
-        raise TypeError("Gemini assistant messages require provider_content")
-    return [dict(step) for step in provider_content if isinstance(step, dict)]
 
 
 def _user_content(message: dict[str, Any]) -> list[dict[str, str]]:
@@ -193,8 +184,12 @@ def _user_content(message: dict[str, Any]) -> list[dict[str, str]]:
     if not isinstance(content, list):
         raise TypeError("GeminiModel message content must be a string or list")
 
+    return _content_items(content)
+
+
+def _content_items(items: list[Any]) -> list[dict[str, str]]:
     converted: list[dict[str, str]] = []
-    for item in content:
+    for item in items:
         if not isinstance(item, dict):
             continue
         if item.get("type") == "input_text":
@@ -235,47 +230,10 @@ def _strip_unsupported_schema_keys(value: Any) -> Any:
 
 
 def _function_result_content(output: Any) -> list[dict[str, str]]:
-    if not isinstance(output, list):
-        return [{"type": "text", "text": _result_text(output)}]
-
-    content: list[dict[str, str]] = []
-    for item in output:
-        if not isinstance(item, dict):
-            continue
-        if item.get("type") == "input_text":
-            content.append({"type": "text", "text": str(item.get("text") or "")})
-        elif item.get("type") == "input_image":
-            image = _image_content(
-                str(item.get("image_url") or ""),
-                str(item.get("detail") or "high"),
-            )
-            if image is not None:
-                content.append(image)
-    return content or [{"type": "text", "text": json.dumps(output)}]
-
-
-def _result_text(output: Any) -> str:
-    if isinstance(output, str):
-        return output
-    return json.dumps(output)
-
-
-def _function_result_is_error(output: Any) -> bool:
-    if isinstance(output, list):
-        output = next(
-            (
-                item.get("text")
-                for item in output
-                if isinstance(item, dict) and item.get("type") == "input_text"
-            ),
-            None,
-        )
-    if isinstance(output, str):
-        try:
-            output = json.loads(output)
-        except json.JSONDecodeError:
-            return False
-    return isinstance(output, dict) and "error" in output
+    if isinstance(output, list) and (items := _content_items(output)):
+        return items
+    text = output if isinstance(output, str) else json.dumps(output)
+    return [{"type": "text", "text": text}]
 
 
 def _image_content(image_url: str, detail: str) -> dict[str, str] | None:
@@ -305,28 +263,28 @@ def _record_step(step: Any) -> dict[str, Any]:
     return step.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def _response_text(steps: list[Any]) -> str:
+def _response_text(steps: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for step in steps:
-        if _value(step, "type") != "model_output":
+        if step.get("type") != "model_output":
             continue
-        for content in _value(step, "content") or []:
-            text = _value(content, "text")
-            if _value(content, "type") == "text" and isinstance(text, str):
+        for content in step.get("content") or []:
+            text = response_value(content, "text")
+            if response_value(content, "type") == "text" and isinstance(text, str):
                 parts.append(text)
     return "".join(parts)
 
 
-def _response_tool_calls(steps: list[Any]) -> list[dict[str, Any]]:
+def _response_tool_calls(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     for step in steps:
-        if _value(step, "type") != "function_call":
+        if step.get("type") != "function_call":
             continue
-        call_id = str(_value(step, "id") or "")
-        name = str(_value(step, "name") or "")
+        call_id = str(step.get("id") or "")
+        name = str(step.get("name") or "")
         if not call_id or not name:
             raise ModelError("Gemini returned a function call without an id or name")
-        arguments = _value(step, "arguments")
+        arguments = step.get("arguments")
         calls.append(
             {
                 "id": call_id,
@@ -337,8 +295,8 @@ def _response_tool_calls(steps: list[Any]) -> list[dict[str, Any]]:
     return calls
 
 
-def _response_has_thoughts(steps: list[Any]) -> bool:
-    return any(_value(step, "type") == "thought" for step in steps)
+def _response_has_thoughts(steps: list[dict[str, Any]]) -> bool:
+    return any(step.get("type") == "thought" for step in steps)
 
 
 def _response_token_usage(response: Any) -> dict[str, int]:
@@ -346,12 +304,12 @@ def _response_token_usage(response: Any) -> dict[str, int]:
     if usage is None:
         return {}
 
-    input_tokens = _usage_int(usage, "total_input_tokens")
-    cached_tokens = _usage_int(usage, "total_cached_tokens")
-    output_tokens = _usage_int(usage, "total_output_tokens")
-    thought_tokens = _usage_int(usage, "total_thought_tokens")
+    input_tokens = token_count(usage, "total_input_tokens")
+    cached_tokens = token_count(usage, "total_cached_tokens")
+    output_tokens = token_count(usage, "total_output_tokens")
+    thought_tokens = token_count(usage, "total_thought_tokens")
     total_tokens = (
-        _usage_int(usage, "total_tokens") or input_tokens + output_tokens + thought_tokens
+        token_count(usage, "total_tokens") or input_tokens + output_tokens + thought_tokens
     )
     return {
         "input_tokens": input_tokens,
@@ -362,37 +320,21 @@ def _response_token_usage(response: Any) -> dict[str, int]:
     }
 
 
-def _usage_int(usage: Any, name: str) -> int:
-    value = _value(usage, name)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _value(value: Any, name: str) -> Any:
-    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
-
-
-def _response_cost(model: str, usage: dict[str, int]) -> float:
+def _response_cost(model: str, usage: dict[str, int], *, today: date | None = None) -> float:
     spec = _MODELS.get(model)
     if spec is None or not usage:
         return 0.0
+    if model == "gemini-3.8-flash" and (today or date.today()) >= _FLASH_STANDARD_PRICING_START:
+        spec = _FLASH_STANDARD_SPEC
 
-    prices = (spec.input_price, spec.cached_input_price, spec.output_price)
-    input_tokens = usage.get("input_tokens", 0)
-    if input_tokens > _LONG_CONTEXT_THRESHOLD_TOKENS and spec.long_context_prices is not None:
-        prices = spec.long_context_prices
-
-    input_price, cached_input_price, output_price = prices
     cached_tokens = usage.get("cached_input_tokens", 0)
-    uncached_tokens = max(0, input_tokens - cached_tokens)
+    uncached_tokens = max(0, usage.get("input_tokens", 0) - cached_tokens)
     billed_output_tokens = usage.get("output_tokens", 0) + usage.get("thought_tokens", 0)
     return round(
         (
-            uncached_tokens * input_price
-            + cached_tokens * cached_input_price
-            + billed_output_tokens * output_price
+            uncached_tokens * spec.input_price
+            + cached_tokens * spec.cached_input_price
+            + billed_output_tokens * spec.output_price
         )
         / 1_000_000,
         8,
@@ -405,15 +347,10 @@ def context_window_tokens_for(model: str) -> int | None:
 
 
 def _raise_for_bad_status(response: Any, tool_calls: list[dict[str, Any]]) -> None:
-    status = _value(response, "status")
+    status = response_value(response, "status")
     if status in {None, "completed"} or (status == "requires_action" and tool_calls):
         return
     raise ModelError(f"Gemini interaction ended with status {status}")
-
-
-def _format_exception(exc: BaseException) -> str:
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message or repr(exc)}"
 
 
 __all__ = ["DEFAULT_GEMINI_MODEL", "KNOWN_MODELS", "GeminiModel", "context_window_tokens_for"]

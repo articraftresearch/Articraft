@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import typer
 from pydantic import ValidationError
@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from articraft import api
 from articraft.agent.record import Record
 from articraft.compiler.worker import texture_run
-from articraft.settings import DEFAULT_OUTPUT_DIR, Settings, get_settings
+from articraft.settings import DEFAULT_OUTPUT_DIR, Provider, Settings, get_settings
 from articraft.tui import print_settings_error, replay_run, run_live
 from articraft.viewer import load_viewer_run, serve_viewer
 
@@ -33,8 +33,7 @@ def generate(
         resolve_path=True,
         help="Local reference image for reconstruction.",
     ),
-    provider: Literal["openai", "gemini", "anthropic", "openrouter", "atlascloud"]
-    | None = typer.Option(
+    provider: Provider | None = typer.Option(
         None,
         "--provider",
         case_sensitive=False,
@@ -45,7 +44,7 @@ def generate(
     effort: str | None = typer.Option(
         None,
         "--effort",
-        help="OpenAI reasoning effort.",
+        help="Reasoning effort for OpenAI, Anthropic, and Gemini models.",
     ),
     compile_timeout: float | None = typer.Option(
         None,
@@ -57,6 +56,12 @@ def generate(
         None,
         "--tui/--no-tui",
         help="Show the live run UI (default: on when attached to a terminal).",
+    ),
+    image_gen: bool = typer.Option(
+        False, "--image-gen", help="Allow the agent to generate and edit paid OpenAI images."
+    ),
+    image_model: str | None = typer.Option(
+        None, "--image-model", help="OpenAI image model for --image-gen."
     ),
     textures: bool = typer.Option(
         False,
@@ -73,7 +78,9 @@ def generate(
     if image is not None and not image.exists():
         typer.echo(f"reference image does not exist: {image}", err=True)
         raise typer.Exit(2)
-    settings = _settings(provider, model, output_dir, effort, compile_timeout, physics)
+    settings = _settings(
+        provider, model, output_dir, effort, compile_timeout, physics, image_gen, image_model
+    )
     if image is not None and settings.provider in {"openrouter", "atlascloud"}:
         name = "OpenRouter" if settings.provider == "openrouter" else "Atlas Cloud adapter"
         typer.echo(f"{name} does not support reference images.", err=True)
@@ -306,12 +313,14 @@ def _default_output_dir() -> Path:
 
 
 def _settings(
-    provider: Literal["openai", "gemini", "anthropic", "openrouter", "atlascloud"] | None,
+    provider: Provider | None,
     model: str | None,
     output_dir: Path | None,
     effort: str | None,
     compile_timeout: float | None,
     physics: bool = False,
+    image_gen: bool = False,
+    image_model: str | None = None,
 ) -> Settings:
     try:
         settings = get_settings()
@@ -328,6 +337,8 @@ def _settings(
             effort=effort,
             compile_timeout=compile_timeout,
             physics=physics,
+            image_gen=image_gen,
+            image_model=image_model,
         )
     except ValueError as exc:
         print_settings_error(detail=str(exc))

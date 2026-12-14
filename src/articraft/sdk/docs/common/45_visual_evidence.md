@@ -149,8 +149,11 @@ Use `ModelView.front()`, `side()`, `top()`, or `three_quarter()` for a common ca
 `projection` accepts `orthographic` or `perspective`. `color_by` accepts `part`, `shape`, or
 `material`.
 
-Use `selected_parts` or `selected_shapes` to isolate geometry. Use `PointOverlay` for a world
-position and `LineOverlay` for a world segment.
+Use `selected_parts` or `selected_shapes` to isolate geometry. `selected_parts` takes body
+names. `selected_shapes` takes `(body, shape)` name pairs. A name that the model does not have
+raises `ValidationError`.
+
+Use `PointOverlay` for a world position and `LineOverlay` for a world segment.
 
 ```python
 tip_path = ctx.track_point("arm", (0.0, 0.0, 0.4), poses)

@@ -7,17 +7,19 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+Provider = Literal["openai", "gemini", "anthropic", "openrouter", "atlascloud"]
+
 DEFAULT_OUTPUT_DIR = Path("runs")
 DEFAULT_MAX_TURNS = 100
 DEFAULT_COMPILE_TIMEOUT_SECONDS = 900.0
-DEFAULT_OPENAI_MODEL = "gpt-6-astra"
+DEFAULT_OPENAI_MODEL = "gpt-6.3-astra"
 DEFAULT_OPENAI_MAX_ATTEMPTS = 4
 DEFAULT_OPENAI_REQUEST_TIMEOUT_SECONDS = 900.0
 DEFAULT_PROVIDER = "openai"
-DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5"
+DEFAULT_ANTHROPIC_MODEL = "claude-fable-5-2"
 DEFAULT_ANTHROPIC_MAX_ATTEMPTS = 4
 DEFAULT_ANTHROPIC_REQUEST_TIMEOUT_SECONDS = 3600.0
-DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
 DEFAULT_GEMINI_MAX_ATTEMPTS = 4
 DEFAULT_GEMINI_REQUEST_TIMEOUT_SECONDS = 900.0
 DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
@@ -37,7 +39,7 @@ class Settings(BaseSettings):
         default=DEFAULT_OUTPUT_DIR,
         validation_alias="ARTICRAFT_OUTPUT_DIR",
     )
-    provider: Literal["openai", "gemini", "anthropic", "openrouter", "atlascloud"] = Field(
+    provider: Provider = Field(
         default=DEFAULT_PROVIDER,
         validation_alias="ARTICRAFT_PROVIDER",
     )
@@ -45,7 +47,15 @@ class Settings(BaseSettings):
         default=DEFAULT_OPENAI_MODEL,
         validation_alias="ARTICRAFT_MODEL",
     )
-    openai_reasoning_effort: str = Field(
+    image_gen: bool = False
+    image_model: Literal[
+        "gpt-image-2.5-flare",
+        "gpt-image-2.5-sunburst",
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
+    ] = "gpt-image-2.5-flare"
+    # One effort for every provider that takes one: OpenAI, Anthropic, and Gemini.
+    reasoning_effort: str = Field(
         default="high",
         validation_alias="ARTICRAFT_REASONING_EFFORT",
     )
@@ -191,9 +201,7 @@ class Settings(BaseSettings):
 
     @property
     def selected_reasoning_effort(self) -> str:
-        if self.provider == "openai":
-            return self.openai_reasoning_effort
-        return ""
+        return "" if self.provider in {"openrouter", "atlascloud"} else self.reasoning_effort
 
 
 @cache

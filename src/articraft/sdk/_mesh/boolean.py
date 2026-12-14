@@ -43,10 +43,7 @@ def _from_manifold(manifold: manifold3d.Manifold) -> MeshGeometry:
     mesh = manifold.to_mesh()
     vertices = np.asarray(mesh.vert_properties, dtype=np.float64)
     faces = np.asarray(mesh.tri_verts, dtype=np.int64)
-    return MeshGeometry(
-        vertices=[(float(vertex[0]), float(vertex[1]), float(vertex[2])) for vertex in vertices],
-        faces=[(int(face[0]), int(face[1]), int(face[2])) for face in faces],
-    )
+    return MeshGeometry._from_arrays(vertices, faces)
 
 
 def boolean_union(a: MeshGeometry, b: MeshGeometry) -> MeshGeometry:

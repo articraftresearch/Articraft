@@ -49,6 +49,8 @@ JointDOF(axis: JointAxis, limits: tuple[float, float] | None = None)
 
 All unlisted axes are locked. Translation limits use meters. Rotation limits use radians.
 
+`axis` also accepts the value or the name of an axis, such as `"rotZ"` or `"ROT_Z"`.
+
 Each limit range must include zero. Omit `limits` when the axis has no bounds.
 
 ## `model.joint(...)`
@@ -61,9 +63,11 @@ model.joint(
     endpoint0: BodyFrame,
     endpoint1: BodyFrame,
     *,
-    dofs: Iterable[JointDOF] = (),
+    dofs: Iterable[JointDOF] | JointDOF = (),
 ) -> Joint
 ```
+
+Pass one `JointDOF` directly when the joint has one freedom.
 
 The endpoints are equal peers. Neither endpoint is the parent. One endpoint can use
 `WORLD.at(...)`.
@@ -197,6 +201,45 @@ authored D6 constraints, but it does not simulate dynamics.
 
 Closed loop simulation stability depends on the physics engine, time step, and solver
 settings.
+
+## Coupled joints
+
+Use `model.couple(...)` when one joint moves only because another joint moves:
+
+```python
+model.couple(follower, driver, *, ratio=1.0) -> Coupling
+```
+
+The follower position is `ratio * driver`. Each end is a joint, a joint name, or a degree of
+freedom identifier such as `"stage.transZ"`.
+
+The ratio carries the units of both axes:
+
+- Two meshed gears use radians per radian, such as `ratio=-TEETH_A / TEETH_B`.
+- A rack or a lead screw uses meters per radian, such as the pinion pitch radius.
+- A telescoping stage or a linked lid uses a plain number, such as `1.0` or `-1.0`.
+
+```python
+turn = model.joint(
+    "turn", housing.at(AXLE), pinion.at(), dofs=JointDOF("rotZ", limits=(-3.0, 3.0))
+)
+slide = model.joint(
+    "slide", housing.at(RAIL), rack.at(), dofs=JointDOF("transX", limits=(-0.04, 0.04))
+)
+model.couple(slide, turn, ratio=PITCH_RADIUS)
+```
+
+Pose the driver. `TestContext.pose(...)` and `forward_kinematics(...)` reject a position for
+a follower.
+
+A limited follower must reach every driver position. Resolution fails when `ratio` times the
+driver limits leaves the follower limits.
+
+A follower can drive another follower. A degree of freedom follows one driver at most. A
+closing joint cannot be coupled.
+
+The USDZ file stores each `Coupling` on the follower joint. The simulation holds it as a joint
+equality.
 
 ## Authoritative states
 

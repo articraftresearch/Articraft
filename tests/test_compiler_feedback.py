@@ -58,6 +58,26 @@ def test_compile_report_clean_success_uses_articraft_style_block() -> None:
     )
 
 
+def test_compile_report_shows_what_was_built_beside_what_was_found() -> None:
+    summary = "box: 1 rigid body, 0 joints, 0.2 x 0.2 x 0.1 m overall (x y z)"
+    report = build_compile_report(status="success", model_summary=summary)
+
+    assert report["signals_text"] == (
+        "<compile_signals>\n"
+        "<summary>\n"
+        "status=success failures=0 warnings=0 notes=0\n"
+        "Compile passed cleanly.\n"
+        "</summary>\n"
+        "\n"
+        "<model>\n"
+        f"{summary}\n"
+        "</model>\n"
+        "</compile_signals>"
+    )
+    # Re-rendering for a repeated failure keeps the model block.
+    assert "<model>" in render_compile_report(report)["signals_text"]
+
+
 def test_compile_report_lists_visual_evidence_paths() -> None:
     test_report = TestReport(
         passed=True,
@@ -452,19 +472,6 @@ def test_mesh_authoring_error_is_a_mesh_health_signal() -> None:
     assert signal["code"] == "COMPILE_MESH_HEALTH"
     assert "reported bounds" in report["signals_text"]
     assert "allow_mesh_issues" not in report["signals_text"]
-
-
-def test_repeat_and_streak_guidance_escalates() -> None:
-    report = build_compile_report(
-        status="failure",
-        test_report=_failing_report(TestFailure(name="expect_contact(a,b)", details="d")),
-    )
-
-    rendered = render_compile_report(report, repeated=True, failure_streak=3)
-
-    assert "This failure matches the previous compile attempt." in rendered["signals_text"]
-    assert "This is compile failure 3 in a row." in rendered["signals_text"]
-    assert "exec_command" in rendered["signals_text"]
 
 
 def test_failure_signature_ignores_warning_only_reports() -> None:

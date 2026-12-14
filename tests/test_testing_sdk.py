@@ -3,10 +3,11 @@ from __future__ import annotations
 import warnings
 
 import pytest
-from build123d import Box, Pos
+from build123d import Axis, Box, Pos
 
 from articraft.errors import ValidationError
 from articraft.sdk import (
+    WORLD,
     AllowedMeshIssues,
     AllowedOverlap,
     BoxGeometry,
@@ -138,6 +139,27 @@ def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
     assert context.part_world_bounds(body) == ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
 
 
+def test_geometry_checks_select_the_same_shape_in_a_placed_body() -> None:
+    model = RigidBodyAssembly("selectors")
+    body = model.rigid_body("body")
+    add_box(body, "left", x=-1.0)
+    add_box(body, "right", x=1.0)
+    context = TestContext(model)
+    state = model.physics_state({body: JointFrame(xyz=(2.0, 0.0, 0.0))})
+
+    with context.state(state):
+        assert context.measure_geometry(body, shape="right").bounds == (
+            (2.5, -0.5, -0.5),
+            (3.5, 0.5, 0.5),
+        )
+        assert context.fail_if_mesh_unhealthy("body", shape="right")
+    for check in (context.measure_geometry, context.fail_if_mesh_unhealthy):
+        with pytest.raises(ValidationError, match="shape requires a part selector"):
+            check(shape="left")
+        with pytest.raises(ValidationError, match="unknown shape"):
+            check("body", shape="missing")
+
+
 def test_world_bounds_transform_large_mesh_without_runtime_warnings() -> None:
     model = RigidBodyAssembly("large_mesh_transform")
     root = model.rigid_body("root")
@@ -248,6 +270,112 @@ def test_pose_changes_prismatic_part_transform_and_restores() -> None:
         assert ctx.expect_collision("base", "slider", shape_a="body", shape_b="body")
     assert ctx.part_world_position("slider") == rest
     assert posed[0] < rest[0]
+
+
+def test_describe_reports_sizes_and_joint_axes_in_the_current_pose() -> None:
+    model = RigidBodyAssembly("cabinet")
+    frame = model.rigid_body("frame")
+    frame.add(Box(0.8, 0.4, 0.6), name="carcass")
+    frame.add(Pos(Z=0.31) * Box(0.8, 0.4, 0.02), name="top")
+    drawer = model.rigid_body("drawer")
+    drawer.add(Box(0.6, 0.38, 0.2), name="tray")
+    model.joint(
+        "runner",
+        frame.at(),
+        drawer.at(),
+        dofs=JointDOF(JointAxis.TRANS_Y, limits=(-0.3, 0.0)),
+    )
+    model.joint("anchor", WORLD.at(), frame.at())
+    ctx = TestContext(model)
+
+    assert ctx.describe() == (
+        "cabinet: 2 rigid bodies, 2 joints, 0.8 x 0.4 x 0.62 m overall (x y z)\n"
+        "rigid bodies (world bounds in m):\n"
+        "  frame   x -0.4..0.4  y -0.2..0.2  z -0.3..0.32  shapes: carcass, top\n"
+        "  drawer  x -0.3..0.3  y -0.19..0.19  z -0.1..0.1  shapes: tray\n"
+        "joints (axes in world coordinates):\n"
+        "  runner: frame -> drawer at (0, 0, 0), slides along +y from -0.3 to 0 m\n"
+        "  anchor: WORLD -> frame at (0, 0, 0), fixed"
+    )
+    with ctx.pose(runner=-0.3):
+        assert "  drawer  x -0.3..0.3  y -0.49..-0.11  z -0.1..0.1" in ctx.describe()
+
+
+def test_describe_names_hinge_axes_and_loop_closures() -> None:
+    model = RigidBodyAssembly("frame_and_flap")
+    wall = model.rigid_body("wall")
+    wall.add(Box(0.2, 0.02, 0.2), name="panel")
+    flap = model.rigid_body("flap")
+    flap.add(Box(0.2, 0.02, 0.2), name="panel")
+    swing = JointDOF(JointAxis.ROT_Z, limits=(0.0, 1.5708))
+    hinge = model.joint("hinge", wall.at(Axis.X), flap.at(Axis.X), dofs=swing)
+    model.articulation("main", root=wall, joints=[hinge])
+    model.joint("stay", wall.at(Axis.X), flap.at(Axis.X), dofs=JointDOF(JointAxis.ROT_Z))
+
+    lines = TestContext(model).describe().splitlines()
+
+    # A frame bound to a feature turns about the feature, whatever its local axis is called.
+    assert lines[-2] == (
+        "  hinge: wall -> flap at (0, 0, 0), turns about +x from 0 to 1.5708 rad (0 to 90 deg)"
+    )
+    assert lines[-1] == ("  stay: wall -> flap at (0, 0, 0), turns about +x freely (closes a loop)")
+
+
+def test_a_coupled_joint_is_posed_and_swept_through_its_driver() -> None:
+    model = RigidBodyAssembly("vise")
+    bed = model.rigid_body("bed")
+    bed.add(Box(0.3, 0.1, 0.02), name="plate")
+    screw = model.rigid_body("screw")
+    screw.add(Pos(Z=0.03) * Box(0.3, 0.01, 0.01), name="rod")
+    jaw = model.rigid_body("jaw")
+    jaw.add(Pos(Z=0.035) * Box(0.02, 0.1, 0.05), name="block")
+    turn = model.joint("turn", bed.at(), screw.at(), dofs=JointDOF("rotX", limits=(0.0, 6.0)))
+    travel = model.joint("travel", bed.at(), jaw.at(), dofs=JointDOF("transX", limits=(0.0, 0.1)))
+    model.couple(travel, turn, ratio=0.01)
+    ctx = TestContext(model)
+
+    with ctx.pose(turn=5.0):
+        assert ctx.part_world_position(jaw)[0] == pytest.approx(0.05)
+    for pose_the_follower in (
+        lambda: ctx.pose(travel=0.01).__enter__(),
+        lambda: ctx.sample_joint(travel),
+        lambda: ctx.sample_dof(travel, "transX"),
+    ):
+        with pytest.raises(ValidationError, match=r"cannot be posed; pose 'turn\.rotX' instead"):
+            pose_the_follower()
+    assert ctx.describe().splitlines()[-2:] == [
+        "couplings (a follower moves only with its driver):",
+        "  travel.transX = 0.01 * turn.rotX",
+    ]
+    # The compiler's motion sweep reaches the follower by sweeping the driver.
+    assert ctx.fail_if_articulation_separates_child()
+
+
+def test_rotation_limits_past_a_full_turn_warn_that_limits_are_radians() -> None:
+    model = RigidBodyAssembly("box")
+    base = model.rigid_body("base")
+    add_box(base, "shell")
+    limits = {
+        "hinge": JointDOF("rotY", limits=(0.0, 110.0)),
+        "slide": JointDOF("transX", limits=(0.0, 110.0)),
+        "knob": JointDOF("rotZ", limits=(-3.2, 3.2)),
+        "screw": JointDOF("rotX", limits=(0.0, 60.0)),
+    }
+    for name, dof in limits.items():
+        part = model.rigid_body(f"{name}_part")
+        add_box(part, "panel")
+        model.joint(name, base.at(), part.at(), dofs=dof)
+    # A lead screw turns many times on purpose, so a coupled DOF is not suspect.
+    model.couple("slide", "screw")
+    ctx = TestContext(model)
+
+    assert ctx.warn_if_absurd_dimensions()
+
+    assert ctx.report().warnings == (
+        "Rotation limit warning:\n"
+        "'hinge.rotY' turns from 0 to 110 rad, more than one full turn. "
+        "Limits are radians: use math.radians(...) if these are degrees.",
+    )
 
 
 def test_pose_rejects_an_unknown_joint_position() -> None:

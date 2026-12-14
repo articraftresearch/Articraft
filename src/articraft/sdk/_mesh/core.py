@@ -440,11 +440,19 @@ class MeshGeometry:
         if process:
             mesh = mesh.copy()
             mesh.process(validate=True)
+        return cls._from_arrays(mesh.vertices, mesh.faces, normal_crease_angle=normal_crease_angle)
+
+    @classmethod
+    def _from_arrays(
+        cls,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        *,
+        normal_crease_angle: float | None = None,
+    ) -> MeshGeometry:
         return cls(
-            vertices=[
-                (float(vertex[0]), float(vertex[1]), float(vertex[2])) for vertex in mesh.vertices
-            ],
-            faces=[(int(face[0]), int(face[1]), int(face[2])) for face in mesh.faces],
+            vertices=[(float(v[0]), float(v[1]), float(v[2])) for v in vertices],
+            faces=[(int(f[0]), int(f[1]), int(f[2])) for f in faces],
             normal_crease_angle=normal_crease_angle,
         )
 
@@ -658,7 +666,6 @@ class CylinderGeometry(MeshGeometry):
         created = trimesh.creation.cylinder(radius=radius, height=height, sections=sections)
         if not closed:
             created.update_faces(np.abs(created.face_normals[:, 2]) < 0.999)
-            created.remove_unreferenced_vertices()
         converted = _from_created(created)
         super().__init__(converted.vertices, converted.faces)
 
@@ -674,10 +681,7 @@ class ConeGeometry(MeshGeometry):
         created = trimesh.creation.cone(radius=radius, height=height, sections=sections)
         created.apply_translation((0.0, 0.0, -height * 0.5))
         if not closed:
-            normals = created.face_normals
-            keep = np.abs(normals[:, 2]) < 0.999
-            created.update_faces(keep)
-            created.remove_unreferenced_vertices()
+            created.update_faces(np.abs(created.face_normals[:, 2]) < 0.999)
         converted = _from_created(created)
         super().__init__(converted.vertices, converted.faces)
 
@@ -1519,10 +1523,7 @@ def build123d_to_mesh(
         vertices=[(float(vertex.X), float(vertex.Y), float(vertex.Z)) for vertex in vertices],
         faces=[(int(face[0]), int(face[1]), int(face[2])) for face in faces],
     )
-    mesh = geometry.to_trimesh(process=True)
-    mesh.remove_unreferenced_vertices()
-    mesh.fix_normals(multibody=True)
-    return MeshGeometry.from_trimesh(mesh)
+    return _from_created(geometry.to_trimesh(process=True))
 
 
 def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:

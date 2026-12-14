@@ -6,30 +6,41 @@ import asyncio
 import contextlib
 import logging
 import os
-import secrets
 import signal
 import sys
+import sysconfig
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from articraft import package_dir
 from articraft.agent._child_process import child_environment
 from articraft.agent.tools._paths import scoped_path
 
 DEFAULT_YIELD_TIME_MS = 10_000
 MAX_YIELD_TIME_MS = 30_000
+# After a write the caller wants the reply, not the end of the command.
+DEFAULT_WRITE_YIELD_MS = 250
+# An empty poll means "I am waiting for this to finish". Waiting at least this
+# long costs nothing when the command exits sooner, and stops a short yield from
+# turning one slow command into a turn per second.
+MIN_EMPTY_POLL_MS = 5_000
+MAX_EMPTY_POLL_MS = 300_000
 MAX_OUTPUT_TOKENS = 10_000
 MAX_OUTPUT_BYTES = 1024 * 1024
 SESSION_CLOSE_TIMEOUT = 5.0
+INTERRUPT = "\x03"
+END_OF_INPUT = "\x04"
 
 LOGGER = logging.getLogger(__name__)
 
 YIELD_TIME_MS_PROPERTY = {
     "type": "integer",
     "description": (
-        f"Wait before yielding output. Defaults to {DEFAULT_YIELD_TIME_MS} ms; "
-        f"values above {MAX_YIELD_TIME_MS} ms are capped."
+        "Longest wait for a command that is still running. The call returns as soon as "
+        f"the command exits, so leave this unset for scripts. Defaults to "
+        f"{DEFAULT_YIELD_TIME_MS} ms; values above {MAX_YIELD_TIME_MS} ms are capped."
     ),
 }
 MAX_OUTPUT_TOKENS_PROPERTY = {
@@ -74,29 +85,31 @@ class OutputBuffer:
             del self._tail[:overflow]
             self._omitted += overflow
 
-    def drain(self) -> tuple[bytes, int]:
-        data = bytes(self._head + self._tail)
-        omitted = self._omitted
+    def drain(self) -> tuple[bytes, bytes, int]:
+        """Take the head, the tail, and the count of bytes dropped between them."""
+        drained = bytes(self._head), bytes(self._tail), self._omitted
         self._head.clear()
         self._tail.clear()
         self._omitted = 0
-        return data, omitted
+        return drained
 
 
 @dataclass
 class ExecSession:
-    """A running subprocess plus its output pumps.
+    """A running subprocess plus its output pump.
 
-    Owns its own lifecycle: reader tasks are stored (not fire-and-forget) so
-    ``aclose`` can cancel them, and stdin is closed on teardown. A finished
-    session tears itself down from ``poll`` while the loop is still alive.
+    Stdout and stderr share one pipe, so output is kept in the order the command
+    wrote it. The session owns its own lifecycle: its tasks are stored (not
+    fire-and-forget) so ``aclose`` can cancel them, and stdin is closed on
+    teardown. A finished session tears itself down from ``poll`` while the loop
+    is still alive.
     """
 
     session_id: int
     proc: asyncio.subprocess.Process
-    stdout: OutputBuffer
-    stderr: OutputBuffer
-    output_event: asyncio.Event
+    workspace: Path
+    output: OutputBuffer = field(default_factory=OutputBuffer)
+    output_event: asyncio.Event = field(default_factory=asyncio.Event)
     _readers: list[asyncio.Task[None]] = field(default_factory=list)
     _closed: bool = False
 
@@ -109,42 +122,41 @@ class ExecSession:
         return bool(self._readers) and all(task.done() for task in self._readers)
 
     async def write(self, chars: str) -> None:
+        """Send input the way a terminal would: Ctrl-C interrupts, Ctrl-D ends the input."""
         if not chars:
             return
-        if not self.alive or self.proc.stdin is None:
-            raise ValueError(f"stdin is closed for exec session: {self.session_id}")
-        if chars == "\x03":
+        stdin = self.proc.stdin
+        if not self.alive or stdin is None:
+            raise ValueError(f"session {self.session_id} has exited and takes no more input")
+        if chars == INTERRUPT:
             _signal_process_group(self.proc, signal.SIGINT)
-            return
-        self.proc.stdin.write(chars.encode("utf-8"))
-        await self.proc.stdin.drain()
+        elif stdin.is_closing():
+            raise ValueError(f"stdin is closed for session {self.session_id}")
+        elif chars == END_OF_INPUT:
+            stdin.close()
+        else:
+            stdin.write(chars.encode("utf-8"))
+            await stdin.drain()
 
     async def poll(
         self,
         *,
         yield_time: float,
         timeout: float | None,
-        max_output_chars: int,
-    ) -> dict[str, Any]:
+        max_output_tokens: int,
+    ) -> str:
+        """Wait for the command to exit or the yield to pass, then report what it printed."""
         started = time.perf_counter()
         deadline = started + yield_time
-        stdout: list[bytes] = []
-        stderr: list[bytes] = []
-        omitted = 0
         while True:
-            out, out_omitted = self.stdout.drain()
-            err, err_omitted = self.stderr.drain()
-            if out or err:
-                stdout.append(out)
-                stderr.append(err)
-                omitted += out_omitted + err_omitted
-                continue
+            # Clear before checking: nothing can finish between the two, and anything
+            # that finishes afterwards sets the event again.
+            self.output_event.clear()
             if not self.alive and self._streams_closed:
                 break
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
-            self.output_event.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.output_event.wait(), timeout=remaining)
 
@@ -152,26 +164,20 @@ class ExecSession:
         if timed_out:
             _signal_process_group(self.proc, signal.SIGKILL)
             await self.proc.wait()
-            out, out_omitted = self.stdout.drain()
-            err, err_omitted = self.stderr.drain()
-            stdout.append(out)
-            stderr.append(err)
-            omitted += out_omitted + err_omitted
-
         if not self.alive:
             await self.aclose()
 
-        return {
-            "chunk_id": secrets.token_hex(3),
-            "stdout": _decode(b"".join(stdout), max_output_chars),
-            "stderr": _decode(b"".join(stderr), max_output_chars),
-            "returncode": self.proc.returncode,
-            "session_id": self.session_id if self.alive else None,
-            "running": self.alive,
-            "timed_out": timed_out,
-            "wall_time_seconds": round(time.perf_counter() - started, 4),
-            "omitted_bytes": omitted,
-        }
+        if self.alive:
+            state = f"Process running with session ID {self.session_id}"
+        elif timed_out:
+            state = f"Process killed after the {timeout:g} second timeout"
+        else:
+            state = f"Process exited with code {_exit_code(self.proc.returncode)}"
+        output, warning = _fit(*self.output.drain(), max_output_tokens)
+        lines = [f"Wall time: {time.perf_counter() - started:.4f} seconds", state]
+        if warning:
+            lines.append(warning)
+        return "\n".join([*lines, "Output:", _short_paths(output, self.workspace)])
 
     async def aclose(self) -> None:
         if self._closed:
@@ -195,28 +201,26 @@ class ExecSession:
 
     def _spawn_readers(self) -> None:
         assert self.proc.stdout is not None
-        assert self.proc.stderr is not None
         self._readers = [
-            asyncio.create_task(self._read_stream(self.proc.stdout, self.stdout)),
-            asyncio.create_task(self._read_stream(self.proc.stderr, self.stderr)),
+            asyncio.create_task(self._read_output(self.proc.stdout)),
             # Commands may not leave detached work running after the tracked
-            # shell exits; cancelled on aclose like the stream readers.
+            # shell exits; cancelled on aclose like the output reader.
             asyncio.create_task(self._reap_descendants_after_exit()),
         ]
 
     async def _reap_descendants_after_exit(self) -> None:
         await self.proc.wait()
         _signal_process_group(self.proc, signal.SIGKILL)
-        # Wake any poll that is waiting. The stream readers signal once at EOF,
+        # Wake any poll that is waiting. The output reader signals once at EOF,
         # and a poll that woke on that signal before this task finished would
         # find the exit condition still false with nothing left to wake it, so
         # it would wait out its whole deadline for a command already done.
         self.output_event.set()
 
-    async def _read_stream(self, stream: asyncio.StreamReader, buffer: OutputBuffer) -> None:
+    async def _read_output(self, stream: asyncio.StreamReader) -> None:
         try:
             while chunk := await stream.read(8192):
-                buffer.append(chunk)
+                self.output.append(chunk)
                 self.output_event.set()
         finally:
             self.output_event.set()
@@ -241,10 +245,7 @@ class ExecSessions:
 
     async def start(self, run_dir: Path, workspace: Path, args: dict[str, Any]) -> ExecSession:
         if live := self.live_ids():
-            raise ValueError(
-                "an exec_command session is already running; finish it with write_stdin "
-                f"before starting another command (session_id={live[0]})"
-            )
+            raise ValueError(still_running(live[0], "starting another command"))
         cwd = _cwd(workspace, args.get("cwd"))
         command = [
             _shell(args.get("shell")),
@@ -257,35 +258,35 @@ class ExecSessions:
             env=_env(run_dir, workspace, command[0]),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
-        session = ExecSession(
-            session_id=self._allocate(),
-            proc=proc,
-            stdout=OutputBuffer(),
-            stderr=OutputBuffer(),
-            output_event=asyncio.Event(),
-        )
+        session = ExecSession(session_id=self._allocate(), proc=proc, workspace=workspace)
         session._spawn_readers()
         self._sessions[session.session_id] = session
         return session
 
     def get(self, session_id: int) -> ExecSession:
         session = self._sessions.get(session_id)
-        if session is None:
-            raise ValueError(f"unknown exec session: {session_id}")
-        return session
+        if session is not None:
+            return session
+        if session_id < self._next_session_id:
+            raise ValueError(
+                f"session {session_id} has already exited; the call that saw it exit "
+                "returned its last output"
+            )
+        raise ValueError(f"unknown session_id: {session_id}")
 
-    async def poll(self, session: ExecSession, args: dict[str, Any]) -> dict[str, Any]:
-        chunk = await session.poll(
-            yield_time=_yield_time(args),
-            timeout=_timeout(args),
-            max_output_chars=_char_budget(args.get("max_output_tokens")),
+    async def poll(self, session: ExecSession, args: dict[str, Any], *, yield_ms: int) -> str:
+        timeout = _timeout(args)
+        text = await session.poll(
+            yield_time=timeout if timeout is not None else yield_ms / 1000,
+            timeout=timeout,
+            max_output_tokens=_token_budget(args.get("max_output_tokens")),
         )
-        if not chunk["running"]:
+        if not session.alive:
             self._sessions.pop(session.session_id, None)
-        return chunk
+        return text
 
     async def aclose(self) -> None:
         sessions = list(self._sessions.values())
@@ -339,6 +340,9 @@ def _env(run_dir: Path, workspace: Path, shell: str) -> dict[str, str]:
     env["ARTICRAFT_RUN_DIR"] = str(run_dir)
     env["ARTICRAFT_WORKSPACE_DIR"] = str(workspace)
     env["ARTICRAFT_PYTHON"] = sys.executable
+    # A model reads this output through a pipe: no colors, no pagers, and no block
+    # buffering, which would hold prints back and place them after a traceback.
+    env.update(NO_COLOR="1", TERM="dumb", PAGER="cat", GIT_PAGER="cat", PYTHONUNBUFFERED="1")
     return env
 
 
@@ -358,41 +362,68 @@ def _bool(value: object, *, default: bool) -> bool:
     return bool(value)
 
 
-def _yield_time(args: dict[str, Any]) -> float:
-    if args.get("timeout") is not None:
-        return max(0.0, float(args["timeout"]))
-    raw = args.get("yield_time_ms")
+def yield_ms(args: dict[str, Any], default: int, low: int, high: int) -> int:
+    """The requested ``yield_time_ms`` kept within ``low`` and ``high``."""
     try:
-        value = int(raw) if raw is not None else DEFAULT_YIELD_TIME_MS
+        value = int(args.get("yield_time_ms", default))
     except (TypeError, ValueError):
-        value = DEFAULT_YIELD_TIME_MS
-    return max(0.0, min(value, MAX_YIELD_TIME_MS) / 1000)
+        value = default
+    return max(low, min(value, high))
+
+
+def still_running(session_id: int, action: str) -> str:
+    return (
+        f"session {session_id} is still running; call write_stdin with session_id={session_id} "
+        f'to wait for it, or send chars "\\u0003" to interrupt it, before {action}'
+    )
 
 
 def _timeout(args: dict[str, Any]) -> float | None:
     raw = args.get("timeout")
-    return float(raw) if raw is not None else None
+    return max(0.0, float(raw)) if raw is not None else None
 
 
-def _decode(data: bytes, budget: int) -> str:
-    text = data.decode("utf-8", errors="replace")
-    if len(text) <= budget:
-        return text
-    if budget == 0:
-        return f"…{len(text)} chars truncated…"
-    left = text[: budget // 2]
-    right = text[-(budget - len(left)) :]
-    return f"{left}…{len(text) - budget} chars truncated…{right}"
-
-
-def _char_budget(raw_tokens: object) -> int:
+def _token_budget(raw: object) -> int:
     tokens = MAX_OUTPUT_TOKENS
-    if isinstance(raw_tokens, (int, float, str)):
-        try:
-            tokens = int(raw_tokens)
-        except ValueError:
-            tokens = MAX_OUTPUT_TOKENS
-    return max(0, min(MAX_OUTPUT_BYTES, tokens * 4))
+    if isinstance(raw, (int, float, str)):
+        with contextlib.suppress(ValueError):
+            tokens = int(raw)
+    return max(0, min(tokens, MAX_OUTPUT_BYTES // 4))
+
+
+def _fit(head: bytes, tail: bytes, omitted: int, tokens: int) -> tuple[str, str]:
+    """Decode the output and cut its middle down to the token budget.
+
+    Returns the text and a warning line, which is empty when nothing was cut. The
+    start shows what the command set out to do and the end shows how it finished.
+    """
+    start, end = (part.decode("utf-8", errors="replace") for part in (head, tail))
+    half = tokens * 2
+    if not omitted and len(start) + len(end) <= 2 * half:
+        return start + end, ""
+    if not omitted:
+        start = end = start + end
+    start, end = start[:half], end[max(len(end) - half, 0) :]
+    original = (len(head) + len(tail) + omitted + 3) // 4
+    cut = max(original - (len(start) + len(end)) // 4, 1)
+    return (
+        f"{start}\n…{cut} tokens truncated…\n{end}",
+        f"Warning: truncated output (original token count: {original})",
+    )
+
+
+def _short_paths(text: str, workspace: Path) -> str:
+    """Name files as the other tools do: workspace files relative, libraries by package."""
+    libraries = (Path(sysconfig.get_paths()["purelib"]), package_dir.parent)
+    # Longest first: an unresolved path can be the tail of its resolved form.
+    for root in sorted({workspace.resolve(), workspace, *libraries}, key=lambda p: -len(str(p))):
+        text = text.replace(f"{root}{os.sep}", "")
+    return text
+
+
+def _exit_code(returncode: int | None) -> int | None:
+    """A shell's view of the exit: death by signal N reads as 128 + N."""
+    return 128 - returncode if returncode is not None and returncode < 0 else returncode
 
 
 def _signal_process_group(proc: asyncio.subprocess.Process, sig: int) -> None:

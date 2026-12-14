@@ -215,6 +215,24 @@ def test_model_section_meridional_and_motion_views_render(monkeypatch, tmp_path:
     assert Path(artifact.path).is_file()
 
 
+def test_a_visual_selection_must_name_geometry_the_model_has(tmp_path: Path) -> None:
+    model = RigidBodyAssembly("selection")
+    body = model.rigid_body("body")
+    body.add(BoxGeometry((0.1, 0.1, 0.1)), name="shell")
+    body.add(BoxGeometry((0.02, 0.02, 0.2)), name="pin")
+
+    render_view(model, ModelView(selected_shapes=(("body", "pin"),)), tmp_path / "pin.png")
+
+    # A bare shape name, or a misspelled one, is rejected instead of rendering less.
+    with pytest.raises(ValidationError) as error:
+        render_view(model, ModelView(selected_shapes=("pin",)), tmp_path / "bad.png")  # type: ignore[arg-type]
+    assert "does not have: ['pin']" in str(error.value)
+    assert "(rigid body, shape) pairs" in str(error.value)
+    assert "('body', 'pin')" in str(error.value)
+    with pytest.raises(ValidationError, match=r"does not have: \['lid'\]"):
+        render_view(model, ModelView(selected_parts=("lid",)), tmp_path / "bad.png")
+
+
 def test_motion_strip_uses_an_explicit_dof_on_a_multi_dof_joint(
     monkeypatch, tmp_path: Path
 ) -> None:

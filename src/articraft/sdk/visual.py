@@ -10,6 +10,7 @@ import numpy as np
 import trimesh
 from PIL import Image, ImageDraw
 
+from articraft.sdk._bake import BakedTexture, bake_texture
 from articraft.sdk._collision import MeshCollisionKernel
 from articraft.sdk._mesh.core import geometry_to_trimesh
 from articraft.sdk.assembly import WORLD, Joint, JointAxis, RigidBodyAssembly, _frame_matrix
@@ -170,6 +171,7 @@ class _RenderMesh:
     shape: str
     mesh: trimesh.Trimesh
     color: tuple[int, int, int]
+    texture: BakedTexture | None
 
 
 def annotate_image(
@@ -237,6 +239,7 @@ def _render_model(
         pose,
         mesh_tolerance,
         color_by=view.color_by,
+        paint=True,
         selected_parts=view.selected_parts,
         selected_shapes=view.selected_shapes,
     )
@@ -279,14 +282,25 @@ def _render_model(
         valid = lengths > 1e-14
         normals[valid] /= lengths[valid, None]
         shades = 0.42 + 0.58 * np.abs(normals @ light)
-        for triangle, shade, is_valid in zip(triangles, shades, valid, strict=True):
+        for index, (triangle, shade, is_valid) in enumerate(
+            zip(triangles, shades, valid, strict=True)
+        ):
             if not is_valid:
                 continue
             color = cast(
                 tuple[int, int, int],
                 tuple(int(np.clip(channel * float(shade), 0, 255)) for channel in item.color),
             )
-            _raster_triangle(image_array, depth_buffer, triangle, color)
+            _raster_triangle(
+                image_array,
+                depth_buffer,
+                triangle,
+                color,
+                item.texture,
+                index,
+                float(shade),
+                view.projection == "perspective",
+            )
 
     image = Image.fromarray(image_array, mode="RGB")
     draw = ImageDraw.Draw(image)
@@ -462,24 +476,38 @@ def _world_meshes(
     mesh_tolerance: float,
     *,
     color_by: ColorMode,
+    paint: bool = False,
     selected_parts: tuple[str, ...],
     selected_shapes: tuple[tuple[str, str], ...],
 ) -> list[_RenderMesh]:
-    model.validate()
+    bodies = model.resolve().rigid_bodies
     selected = set(selected_parts)
     selected_shape_set = set(selected_shapes)
+    known = {(part.name, name) for part in bodies for name in part.shapes}
+    unknown = sorted(selected - {part.name for part in bodies}) + [
+        pair for pair in selected_shapes if pair not in known
+    ]
+    if unknown:
+        # A misspelled name would otherwise just render less, and look like a model defect.
+        raise ValidationError(
+            f"visual selection names geometry this model does not have: {unknown!r}. "
+            "selected_parts takes rigid body names and selected_shapes takes "
+            f"(rigid body, shape) pairs; this model has {sorted(known)[:12]!r}"
+        )
     transforms = MeshCollisionKernel(model, mesh_tolerance=mesh_tolerance).world_transforms(pose)
     rendered: list[_RenderMesh] = []
-    for part in model.resolve().rigid_bodies:
+    for part in bodies:
         if selected and part.name not in selected:
             continue
         for shape in part._iter_shapes():
             if selected_shape_set and (part.name, shape.name) not in selected_shape_set:
                 continue
             mesh = geometry_to_trimesh(shape.geometry, mesh_tolerance).copy()
-            mesh.apply_transform(transforms[part.name])
             appearance = shape.display_material
+            texture = None
             if color_by == "material" and appearance is not None:
+                if paint and shape.textures:
+                    texture = bake_texture(mesh, shape.textures, appearance.base_color)
                 color = cast(
                     tuple[int, int, int],
                     tuple(round(value * 255) for value in appearance.base_color[:3]),
@@ -488,7 +516,8 @@ def _world_meshes(
                 color = _stable_color(f"{part.name}/{shape.name}")
             else:
                 color = _stable_color(part.name)
-            rendered.append(_RenderMesh(part.name, shape.name, mesh, color))
+            mesh.apply_transform(transforms[part.name])
+            rendered.append(_RenderMesh(part.name, shape.name, mesh, color, texture))
     if not rendered:
         raise ValidationError("visual selection did not match any geometry")
     return rendered
@@ -528,6 +557,10 @@ def _raster_triangle(
     depth_buffer: np.ndarray,
     triangle: np.ndarray,
     color: tuple[int, int, int],
+    texture: BakedTexture | None,
+    index: int,
+    shade: float,
+    perspective: bool,
 ) -> None:
     height, width = depth_buffer.shape
     minimum = np.floor(triangle[:, :2].min(axis=0)).astype(int)
@@ -549,12 +582,26 @@ def _raster_triangle(
     inside = (wa >= -1e-9) & (wb >= -1e-9) & (wc >= -1e-9)
     if not np.any(inside):
         return
-    depth = wa * a[2] + wb * b[2] + wc * c[2]
+    if perspective:
+        inverse_depth = wa / a[2] + wb / b[2] + wc / c[2]
+        depth = 1.0 / np.where(inside, inverse_depth, 1.0)
+    else:
+        depth = wa * a[2] + wb * b[2] + wc * c[2]
     current = depth_buffer[y0 : y1 + 1, x0 : x1 + 1]
     update = inside & (depth < current)
     current[update] = depth[update]
     region = image[y0 : y1 + 1, x0 : x1 + 1]
-    region[update] = color
+    if texture is None:
+        region[update] = color
+    elif update.any():
+        weights = np.column_stack((wa[update], wb[update], wc[update]))
+        if perspective:
+            weights *= depth[update, None] / triangle[:, 2]
+        u, v = (weights @ texture.uv[index]).T
+        h, w = texture.pixels.shape[:2]
+        row = np.clip(((1 - v) * h).astype(int), 0, h - 1)
+        col = np.clip((u * w).astype(int), 0, w - 1)
+        region[update] = texture.pixels[row, col] * shade
 
 
 def _fit_projection(

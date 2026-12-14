@@ -10,7 +10,6 @@ generation.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from harness import (
     GOOD_MAIN_PY,
@@ -91,20 +90,17 @@ def compile_workspace() -> Response:
     return calls(tool_call("compile"))
 
 
-def compile_signals_shown(tool_outputs: list[dict[str, Any]]) -> list[str]:
+def compile_signals_shown(tool_outputs: list[str]) -> list[str]:
     """The rendered <compile_signals> blocks the model was shown, in order."""
-    return [
-        output["result"]["compile_signals"]
-        for output in tool_outputs
-        if isinstance(output.get("result"), dict) and "compile_signals" in output["result"]
-    ]
+    return [output for output in tool_outputs if output.startswith("<compile_signals>")]
 
 
 def event_signal_codes(recorder: EventRecorder) -> list[str]:
     """Machine-readable signal codes from the full compile results in events."""
     codes: list[str] = []
     for finished in recorder.tool_finishes("compile"):
-        bundle = finished.payload["result"]["compile_report"]["signal_bundle"]
+        assert finished.compile_result is not None
+        bundle = finished.compile_result["compile_report"]["signal_bundle"]
         codes.extend(signal["code"] for signal in bundle["signals"])
     return codes
 
@@ -139,15 +135,16 @@ def test_agent_repairs_a_missing_run_tests_with_real_signals(tmp_path: Path) -> 
 
 def test_repeat_failure_guidance_escalates_across_compiles(tmp_path: Path) -> None:
     env = WarmEnvironment(output_dir=tmp_path)
+    broken_main = "raise ValueError('bad loft')\n"
 
     artifacts = run_scenario(
         "a box",
         [
-            write_main(BROKEN_NO_RUN_TESTS),
+            write_main(broken_main),
             compile_workspace(),
-            write_main(BROKEN_NO_RUN_TESTS),
+            write_main(broken_main),
             compile_workspace(),
-            write_main(BROKEN_NO_RUN_TESTS),
+            write_main(broken_main),
             compile_workspace(),
             write_main(GOOD_MAIN_PY),
             compile_workspace(),
@@ -164,6 +161,7 @@ def test_repeat_failure_guidance_escalates_across_compiles(tmp_path: Path) -> No
     assert "matches the previous compile attempt" not in signals[0]
     assert "matches the previous compile attempt" in signals[1]
     assert "compile failure 3 in a row" in signals[2]
+    assert "`exec_command` inspection" in signals[2]
 
 
 def test_a_cached_success_does_not_recompile(tmp_path: Path) -> None:
@@ -275,13 +273,14 @@ render_view(
 
 
 def test_failure_streak_resets_after_a_successful_compile(tmp_path: Path) -> None:
-    """A success clears the streak: the next failure is not flagged as repeated."""
+    """A success clears both repetition and escalation for the next failure."""
     env = WarmEnvironment(output_dir=tmp_path)
 
     artifacts = run_scenario(
         "a box",
         [
             write_main(BROKEN_NO_RUN_TESTS),
+            compile_workspace(),
             compile_workspace(),
             write_main(GOOD_MAIN_PY),
             compile_workspace(),
@@ -292,16 +291,18 @@ def test_failure_streak_resets_after_a_successful_compile(tmp_path: Path) -> Non
             text("done"),
         ],
         env=env,
-        max_turns=9,
+        max_turns=10,
     )
 
     assert artifacts.record.status == "success"
     # the final write restores the exact content of the earlier successful
     # compile, so the freshness cache serves it without a worker call
-    assert env.compile_count == 3
+    assert env.compile_count == 4
     signals = compile_signals_shown(artifacts.tool_outputs())
     assert "matches the previous compile attempt" not in signals[0]
-    assert "matches the previous compile attempt" not in signals[2]
+    assert "matches the previous compile attempt" in signals[1]
+    assert "matches the previous compile attempt" not in signals[3]
+    assert "compile failure 3 in a row" not in signals[3]
 
 
 def test_overlap_allowance_flows_through_the_real_worker(tmp_path: Path) -> None:

@@ -76,6 +76,7 @@ def build_compile_report_from_payload(payload: Mapping[str, Any]) -> dict[str, A
         stderr=str(payload.get("stderr") or ""),
         returncode=payload.get("returncode"),
         test_report=payload.get("test_report"),
+        model_summary=str(payload.get("model_summary") or ""),
     )
 
 
@@ -88,6 +89,7 @@ def build_compile_report(
     stderr: str = "",
     returncode: object = None,
     test_report: object = None,
+    model_summary: str = "",
 ) -> dict[str, Any]:
     report = _report_dict(test_report)
     bundle = _bundle(status, error, report, traceback_text=traceback_text)
@@ -100,8 +102,9 @@ def build_compile_report(
         "returncode": returncode,
         "counts": _counts(bundle.signals),
         "test_report": report,
+        "model_summary": model_summary,
         "signal_bundle": asdict(bundle),
-        "signals_text": render_compile_signals(bundle),
+        "signals_text": render_compile_signals(bundle, model_summary=model_summary),
     }
 
 
@@ -114,6 +117,7 @@ def render_compile_report(
     rendered = dict(report)
     rendered["signals_text"] = render_compile_signals(
         _bundle_from_dict(report["signal_bundle"]),
+        model_summary=str(report.get("model_summary") or ""),
         repeated=repeated,
         failure_streak=failure_streak,
     )
@@ -141,6 +145,7 @@ def compile_failure_signature(report: dict[str, Any]) -> str | None:
 def render_compile_signals(
     bundle: CompileSignalBundle,
     *,
+    model_summary: str = "",
     repeated: bool = False,
     failure_streak: int = 0,
 ) -> str:
@@ -154,6 +159,10 @@ def render_compile_signals(
         summary += f"\nThis is compile failure {failure_streak} in a row."
 
     parts = ["<compile_signals>", "<summary>", summary, "</summary>"]
+    if model_summary:
+        # What was built, beside what was found: scale and joint axes are
+        # checked by reading, without a probe script or a render.
+        parts += ["", "<model>", model_summary, "</model>"]
     _add_section(parts, "failures", "Failures (blocking):", failures)
     _add_section(parts, "warnings", "Warnings (non-blocking):", warnings)
     if notes:

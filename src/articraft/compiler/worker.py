@@ -199,7 +199,7 @@ def _compile_workspace(
             tracker.set_model(object_model)
             with tracker.phase("running authored tests"):
                 authored_report = _run_required_tests(globals_dict)
-            baseline_report = _run_baseline_tests(
+            baseline_report, result.model_summary = _run_baseline_tests(
                 object_model,
                 authored_report,
                 tracker=tracker,
@@ -280,7 +280,8 @@ def _run_baseline_tests(
     *,
     tracker: _CompileTracker,
     physics_enabled: bool = False,
-) -> TestReport:
+) -> tuple[TestReport, str]:
+    """Run the compiler's own checks; also describe the model once it is valid."""
     ctx = TestContext(obj)
     for part_name in authored_report.allowed_isolated_parts:
         ctx.allow_isolated_part(
@@ -307,8 +308,10 @@ def _run_baseline_tests(
         ctx.check_model_valid()
     preliminary = ctx.report()
     if not preliminary.passed:
-        return _without_allowance_notes(preliminary)
+        return _without_allowance_notes(preliminary), ""
 
+    with tracker.phase("measuring the model"):
+        model_summary = ctx.describe()
     with tracker.phase("checking mesh health"):
         ctx.fail_if_mesh_unhealthy()
     if physics_enabled:
@@ -337,11 +340,9 @@ def _run_baseline_tests(
     diagnostics = tuple(
         failure for failure in report.failures if failure.kind not in blocking_kinds
     )
-    return replace(
-        report,
-        passed=not blocking,
-        failures=blocking,
-        diagnostics=diagnostics,
+    return (
+        replace(report, passed=not blocking, failures=blocking, diagnostics=diagnostics),
+        model_summary,
     )
 
 

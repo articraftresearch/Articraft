@@ -20,10 +20,12 @@ from articraft.sdk._collision import (
     GeometryConnectivityFinding,
     MeshCollisionKernel,
     Vec3,
+    _collision_rank,
     _pair_key,
 )
 from articraft.sdk._mesh.core import geometry_to_trimesh
 from articraft.sdk._mesh.health import MeshHealthIssue, analyze_mesh_health
+from articraft.sdk._overlap import DEFAULT_OVERLAP_TOLERANCE, DEFAULT_OVERLAP_VOLUME_TOLERANCE
 from articraft.sdk._values import _as_vec3 as _vec3
 from articraft.sdk._values import _finite, _non_negative
 from articraft.sdk.assembly import (
@@ -32,10 +34,11 @@ from articraft.sdk.assembly import (
     JointAxis,
     JointDOF,
     PhysicsState,
+    ResolvedJoint,
     RigidBodyAssembly,
     _frame_matrix,
 )
-from articraft.sdk.bodies import RigidBody, RigidBodyRef
+from articraft.sdk.bodies import Geometry, RigidBody, RigidBodyRef
 from articraft.sdk.errors import LoopClosureError, ValidationError
 from articraft.sdk.frames import BodyFrame
 from articraft.sdk.mass import resolve_mass
@@ -43,8 +46,6 @@ from articraft.sdk.materials import LIBRARY
 
 DEFAULT_MESH_TOLERANCE = 0.001
 DEFAULT_CONTACT_TOLERANCE = 1e-6
-DEFAULT_OVERLAP_TOLERANCE = 0.005
-DEFAULT_OVERLAP_VOLUME_TOLERANCE = 5e-7
 
 
 class FailureKind(StrEnum):
@@ -393,7 +394,7 @@ class TestContext:
                     f"pose one of the joint names or DOF ids {known!r}"
                 )
             joint, dof = entry
-            self._reject_unposable(joint.name)
+            self._reject_unposable(joint.name, dof_id)
             position = _finite(value, "joint position")
             if dof.limits is not None and not dof.limits[0] <= position <= dof.limits[1]:
                 raise ValidationError(f"joint position {dof_id!r} is outside limits {dof.limits!r}")
@@ -420,11 +421,11 @@ class TestContext:
         finally:
             self._state = previous
 
-    def _reject_unposable(self, name: str) -> None:
-        """A loop-closing joint has no value of its own to pose.
+    def _reject_unposable(self, name: str, dof_id: str | None = None) -> None:
+        """A loop-closing joint or a coupled DOF has no value of its own to pose.
 
         Accepting one silently would sweep N identical poses and pass every
-        check vacuously, so it is an error: pose the tree joints instead.
+        check vacuously, so it is an error: pose the joints that move it instead.
         """
 
         resolved = self.model.resolve()
@@ -433,6 +434,12 @@ class TestContext:
             raise ValidationError(
                 f"joint {name!r} closes a loop and cannot be posed; pose "
                 "the tree joints that move its parts instead"
+            )
+        driver = dof_id and resolved.driver_of(dof_id)
+        if driver != dof_id:
+            raise ValidationError(
+                f"{dof_id!r} follows {driver!r} through a coupling and cannot be posed; "
+                f"pose {driver!r} instead"
             )
 
     def part_world_position(self, part: RigidBodyRef) -> Vec3:
@@ -458,6 +465,46 @@ class TestContext:
             raise ValidationError(f"unknown part: {part_name!r}")
         world = transform @ np.asarray([*local, 1.0], dtype=np.float64)
         return (float(world[0]), float(world[1]), float(world[2]))
+
+    def describe(self) -> str:
+        """Summarize the model in the current pose: its size, bodies, and joints.
+
+        Print it to check scale, placement, and joint axes without rendering a
+        view. The compiler adds the same text to every compile result.
+        """
+
+        resolved = self.model.resolve()
+        transforms = self._kernel().world_transforms(self._placement())
+        bounds = {body.name: self.part_world_bounds(body) for body in resolved.rigid_bodies}
+        # Rounded before subtracting, so the overall size agrees with the bounds below.
+        size = np.round(np.max([high for _, high in bounds.values()], axis=0), 4) - np.round(
+            np.min([low for low, _ in bounds.values()], axis=0), 4
+        )
+        width = max(len(name) for name in bounds)
+        lines = [
+            f"{resolved.name}: {_count(len(bounds), 'rigid body', 'rigid bodies')}, "
+            f"{_count(len(resolved.joints), 'joint', 'joints')}, "
+            f"{' x '.join(_meters(value) for value in size)} m overall (x y z)",
+            "rigid bodies (world bounds in m):",
+        ]
+        for body in resolved.rigid_bodies:
+            low, high = bounds[body.name]
+            extent = "  ".join(
+                f"{axis} {_meters(low[index])}..{_meters(high[index])}"
+                for index, axis in enumerate("xyz")
+            )
+            shapes = ", ".join(_capped(list(body.shapes), _DESCRIBED_SHAPES))
+            lines.append(f"  {body.name:<{width}}  {extent}  shapes: {shapes}")
+        if resolved.joints:
+            lines.append("joints (axes in world coordinates):")
+            lines += [f"  {_joint_summary(item, transforms)}" for item in resolved.joints]
+        if resolved.couplings:
+            lines.append("couplings (a follower moves only with its driver):")
+            lines += [
+                f"  {coupling.follower} = {coupling.ratio:g} * {coupling.driver}"
+                for coupling in resolved.couplings
+            ]
+        return "\n".join(lines)
 
     def expect_coincident(
         self,
@@ -572,6 +619,7 @@ class TestContext:
         self._reject_unposable(joint.name)
         if len(joint.dofs) != 1:
             raise ValidationError("sample_joint requires a joint with exactly one DOF")
+        self._reject_unposable(joint.name, joint.dof_id(joint.dofs[0]))
         return self._sample_dof_values(
             joint,
             joint.dofs[0],
@@ -590,8 +638,8 @@ class TestContext:
     ) -> tuple[PoseSample, ...]:
         """Sample one explicit degree of freedom on a joint."""
         joint = self.model.get_joint(articulation)
-        self._reject_unposable(joint.name)
         selected = joint.get_dof(dof)
+        self._reject_unposable(joint.name, joint.dof_id(selected))
         return self._sample_dof_values(
             joint,
             selected,
@@ -816,7 +864,13 @@ class TestContext:
         shape_a: str | None = None,
         shape_b: str | None = None,
     ) -> DistanceFinding:
-        return self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+        return self._kernel().distance_between(
+            _part_name(part_a, field_name="part_a"),
+            _part_name(part_b, field_name="part_b"),
+            self._placement(),
+            shape_a=shape_a,
+            shape_b=shape_b,
+        )
 
     def _check_poses(
         self,
@@ -877,7 +931,7 @@ class TestContext:
         measured: list[float] = []
 
         def check() -> str | None:
-            result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+            result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
             measured.append(result.distance)
             if result.distance < minimum or (maximum is not None and result.distance > maximum):
                 return _distance_details(result)
@@ -909,7 +963,7 @@ class TestContext:
         tolerance = _non_negative(contact_tol, "contact_tol")
 
         def check() -> str | None:
-            result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+            result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
             if not result.collided and result.distance > tolerance:
                 return _distance_details(result)
             return None
@@ -1008,7 +1062,7 @@ class TestContext:
         contact_tol: float = DEFAULT_CONTACT_TOLERANCE,
         name: str | None = None,
     ) -> bool:
-        result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+        result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
         contact_tol = _non_negative(contact_tol, "contact_tol")
         check_name = name or _check_name("expect_contact", result)
         return self._record(
@@ -1029,7 +1083,7 @@ class TestContext:
         max_distance: float | None = None,
         name: str | None = None,
     ) -> bool:
-        result = self._distance_query(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
+        result = self.distance_between(part_a, part_b, shape_a=shape_a, shape_b=shape_b)
         min_distance = _non_negative(min_distance, "min_distance")
         maximum = None if max_distance is None else _non_negative(max_distance, "max_distance")
         check_name = name or _check_name("expect_distance", result)
@@ -1354,11 +1408,8 @@ class TestContext:
         # tree joints around the ring are swept, so skipping it here loses no
         # coverage a posable sweep could give. (Carried across from #116, where
         # driven joints were skipped for the same reason.)
-        closers = {
-            item.joint.name
-            for item in self.model.resolve().joints
-            if item.exclude_from_articulation
-        }
+        resolved = self.model.resolve()
+        closers = {item.joint.name for item in resolved.joints if item.exclude_from_articulation}
         for articulation in self.model.joints:
             if articulation.body0 is WORLD or articulation.body1 is WORLD:
                 continue
@@ -1374,8 +1425,10 @@ class TestContext:
             child = _part_name(cast(RigidBody, articulation.body1).name, field_name="child")
             # Pose by the swept DOF's qualified id: a bare joint name only
             # resolves for single-DOF joints, and this joint may carry six.
-            dof_id = articulation.dof_id(swept)
-            values = _articulation_sweep_values(articulation, samples, swept)
+            # A coupled DOF moves only with its driver, so the driver is swept.
+            dof_id = resolved.driver_of(articulation.dof_id(swept))
+            driver = self.model.get_joint(dof_id.rsplit(".", 1)[0])
+            values = _articulation_sweep_values(driver, samples, driver.get_dof(dof_id))
             gaps: list[tuple[float, float]] = []
             for value in values:
                 try:
@@ -1441,6 +1494,27 @@ class TestContext:
                 )
         if warnings:
             self.warn("Scale warning:\n" + "\n".join(warnings[:10]))
+        # Limits are radians, so a hinge that swings past a full turn was most
+        # likely written in degrees: (0, 110) is seventeen turns, not a lid. A
+        # coupled DOF is left alone, since a screw or a gear turns many times.
+        coupled = {
+            dof_id
+            for coupling in self.model.couplings
+            for dof_id in (coupling.follower, coupling.driver)
+        }
+        for joint in self.model.joints:
+            for dof in joint.dofs:
+                if dof.limits is None or not cast(JointAxis, dof.axis).is_rotational:
+                    continue
+                if joint.dof_id(dof) in coupled:
+                    continue
+                if max(abs(limit) for limit in dof.limits) > 2.0 * math.pi:
+                    self.warn(
+                        "Rotation limit warning:\n"
+                        f"{joint.dof_id(dof)!r} turns from {dof.limits[0]:g} to "
+                        f"{dof.limits[1]:g} rad, more than one full turn. Limits are radians: "
+                        "use math.radians(...) if these are degrees."
+                    )
         return self._record(check_name, True)
 
     def fail_if_parts_overlap_in_current_pose(
@@ -1484,7 +1558,7 @@ class TestContext:
         for query in remaining:
             key = _pair_key(query.part_a, query.part_b)
             current = representative.get(key)
-            if current is None or _overlap_rank(query) > _overlap_rank(current):
+            if current is None or _collision_rank(query) > _collision_rank(current):
                 representative[key] = query
         details = [_collision_details(representative[key]) for key in sorted(representative)]
         return self._record(
@@ -1536,22 +1610,6 @@ class TestContext:
             shape_b=shape_b,
         )
 
-    def _distance_query(
-        self,
-        part_a: RigidBodyRef,
-        part_b: RigidBodyRef,
-        *,
-        shape_a: str | None,
-        shape_b: str | None,
-    ) -> DistanceFinding:
-        return self._kernel().distance_between(
-            _part_name(part_a, field_name="part_a"),
-            _part_name(part_b, field_name="part_b"),
-            self._placement(),
-            shape_a=shape_a,
-            shape_b=shape_b,
-        )
-
     def _bounds(self, part_name: str, shape_name: str | None) -> Bounds:
         if shape_name is None:
             return self._kernel().part_world_bounds(part_name, self._placement())
@@ -1562,27 +1620,16 @@ class TestContext:
         part: RigidBodyRef | None,
         shape: str | None,
     ) -> list[trimesh.Trimesh]:
-        if shape is not None and part is None:
-            raise ValidationError("shape requires a part selector")
-        selected_part = None if part is None else _part_name(part, field_name="part")
+        geometries = self._selected_geometries(part, shape)
         transforms = self._kernel().world_transforms(self._placement())
         meshes: list[trimesh.Trimesh] = []
-        for model_part in self.model.rigid_bodies:
-            if selected_part is not None and model_part.name != selected_part:
-                continue
-            transform = transforms.get(model_part.name)
+        for part_name, _, geometry in geometries:
+            transform = transforms.get(part_name)
             if transform is None:
                 continue
-            for entry in model_part._iter_shapes():
-                if shape is not None and entry.name != shape:
-                    continue
-                mesh = geometry_to_trimesh(entry.geometry, self.mesh_tolerance).copy()
-                mesh.apply_transform(transform)
-                meshes.append(mesh)
-        if selected_part is not None:
-            self.model.get_rigid_body(selected_part)
-            if shape is not None:
-                self.model.get_rigid_body(selected_part).shape(shape)
+            mesh = geometry_to_trimesh(geometry, self.mesh_tolerance)
+            mesh.apply_transform(transform)
+            meshes.append(mesh)
         if not meshes:
             raise ValidationError("geometry selector did not match any shapes")
         return meshes
@@ -1591,23 +1638,23 @@ class TestContext:
         self,
         part: RigidBodyRef | None,
         shape: str | None,
-    ) -> list[tuple[str, str, object]]:
-        if shape is not None and part is None:
-            raise ValidationError("shape requires a part selector")
-        selected_part = None if part is None else _part_name(part, field_name="part")
-        geometries: list[tuple[str, str, object]] = []
-        for model_part in self.model.rigid_bodies:
-            if selected_part is not None and model_part.name != selected_part:
-                continue
-            geometries.extend(
-                (model_part.name, entry.name, entry.geometry)
-                for entry in model_part._iter_shapes()
-                if shape is None or entry.name == shape
-            )
-        if selected_part is not None:
-            self.model.get_rigid_body(selected_part)
+    ) -> list[tuple[str, str, Geometry]]:
+        if part is None:
             if shape is not None:
-                self.model.get_rigid_body(selected_part).shape(shape)
+                raise ValidationError("shape requires a part selector")
+            bodies = self.model.rigid_bodies
+        else:
+            body = self.model.get_rigid_body(_part_name(part, field_name="part"))
+            if shape is not None:
+                body.shape(shape)  # Report unknown shapes with the available names.
+            bodies = [body]
+
+        geometries = [
+            (body.name, entry.name, entry.geometry)
+            for body in bodies
+            for entry in body._iter_shapes()
+            if shape is None or entry.name == shape
+        ]
         if not geometries:
             raise ValidationError("geometry selector did not match any shapes")
         return geometries
@@ -1682,6 +1729,61 @@ class TestContext:
 
     def _placement(self) -> dict[str, float] | PhysicsState:
         return self._state if self._state is not None else self._pose
+
+
+_DESCRIBED_SHAPES = 8
+
+
+def _capped(names: list[str], limit: int) -> list[str]:
+    return names if len(names) <= limit else [*names[:limit], f"+{len(names) - limit} more"]
+
+
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number} {one if number == 1 else many}"
+
+
+def _meters(value: float) -> str:
+    # A tenth of a millimetre is finer than tessellation, and rounding turns
+    # solver noise such as -1e-17 into a plain 0.
+    return f"{round(float(value), 4) + 0.0:g}"
+
+
+def _joint_summary(item: ResolvedJoint, transforms: Mapping[str, np.ndarray]) -> str:
+    """One line a reader can check against intent: where a joint is and how it moves."""
+
+    joint = item.joint
+    ends = " -> ".join(
+        "WORLD" if body is WORLD else cast(RigidBody, body).name
+        for body in (joint.body0, joint.body1)
+    )
+    frame = _frame_matrix(joint.frame0)
+    if joint.body0 is not WORLD:
+        frame = transforms[cast(RigidBody, joint.body0).name] @ frame
+    motions = []
+    for dof in joint.dofs:
+        axis = cast(JointAxis, dof.axis)
+        direction = _direction(frame[:3, axis.component])
+        if dof.limits is None:
+            span = "freely"
+        elif axis.is_rotational:
+            degrees = " to ".join(f"{math.degrees(limit):.0f}" for limit in dof.limits)
+            span = f"from {_meters(dof.limits[0])} to {_meters(dof.limits[1])} rad ({degrees} deg)"
+        else:
+            span = f"from {_meters(dof.limits[0])} to {_meters(dof.limits[1])} m"
+        verb = "turns about" if axis.is_rotational else "slides along"
+        motions.append(f"{verb} {direction} {span}")
+    origin = ", ".join(_meters(value) for value in frame[:3, 3])
+    closing = " (closes a loop)" if item.exclude_from_articulation else ""
+    return f"{joint.name}: {ends} at ({origin}), {'; '.join(motions) or 'fixed'}{closing}"
+
+
+def _direction(vector: np.ndarray) -> str:
+    """``+z`` for a world axis, the unit vector for anything oblique."""
+
+    for index, axis in enumerate("xyz"):
+        if abs(abs(float(vector[index])) - 1.0) < 1e-6:
+            return f"{'+' if vector[index] > 0 else '-'}{axis}"
+    return "(" + ", ".join(f"{float(value):.3f}" for value in vector) + ")"
 
 
 def _part_name(value: RigidBodyRef, *, field_name: str) -> str:
@@ -1894,11 +1996,6 @@ def _groups(names: set[str], adjacency: dict[str, set[str]]) -> list[set[str]]:
         groups.append(group)
         remaining -= group
     return groups
-
-
-def _overlap_rank(query: CollisionQuery) -> tuple[float, float]:
-    depth = query.overlap_depth or (0.0, 0.0, 0.0)
-    return min(depth), query.overlap_volume
 
 
 __all__ = [
