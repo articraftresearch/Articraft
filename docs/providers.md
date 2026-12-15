@@ -134,7 +134,7 @@ generation requests.
 
 ## Use Atlas Cloud
 
-The `atlascloud` adapter uses the [Chat Completions API](https://www.atlascloud.ai/docs/llm-protocols)
+The `atlascloud` adapter uses the [Chat Completions API](https://www.atlascloud.ai/docs/llm-protocols?utm_source=github&utm_medium=link&utm_campaign=Articraft)
 at `https://api.atlascloud.ai/v1/chat/completions`. It supports text and function calls;
 reference images are not supported by this adapter. Choose a tool-capable model and
 use its exact Atlas Cloud model ID, including the vendor prefix:
