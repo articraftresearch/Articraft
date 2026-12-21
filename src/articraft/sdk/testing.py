@@ -25,7 +25,11 @@ from articraft.sdk._collision import (
 )
 from articraft.sdk._mesh.core import geometry_to_trimesh
 from articraft.sdk._mesh.health import MeshHealthIssue, analyze_mesh_health
-from articraft.sdk._overlap import DEFAULT_OVERLAP_TOLERANCE, DEFAULT_OVERLAP_VOLUME_TOLERANCE
+from articraft.sdk._overlap import (
+    DEFAULT_OVERLAP_TOLERANCE,
+    DEFAULT_OVERLAP_VOLUME_TOLERANCE,
+    _points_bounds,
+)
 from articraft.sdk._values import _as_vec3 as _vec3
 from articraft.sdk._values import _finite, _non_negative
 from articraft.sdk.assembly import (
@@ -697,24 +701,24 @@ class TestContext:
     ) -> bool:
         if minimum is None and maximum is None:
             raise ValidationError("expect_bounds requires minimum, maximum, or both")
-        metrics = self.measure_geometry(part, shape=shape)
+        bounds = _points_bounds(self._selected_world_vertices(part, shape))
         expected_min = None if minimum is None else _vec3(minimum, "minimum")
         expected_max = None if maximum is None else _vec3(maximum, "maximum")
         tolerance = _non_negative(tolerance, "tolerance")
         ok = True
         if expected_min is not None:
             ok = ok and all(
-                abs(metrics.bounds[0][axis] - expected_min[axis]) <= tolerance for axis in range(3)
+                abs(bounds[0][axis] - expected_min[axis]) <= tolerance for axis in range(3)
             )
         if expected_max is not None:
             ok = ok and all(
-                abs(metrics.bounds[1][axis] - expected_max[axis]) <= tolerance for axis in range(3)
+                abs(bounds[1][axis] - expected_max[axis]) <= tolerance for axis in range(3)
             )
         selector = _geometry_selector(part, shape)
         return self._record(
             name or f"expect_bounds({selector})",
             ok,
-            f"bounds={metrics.bounds!r} expected_min={expected_min!r} "
+            f"bounds={bounds!r} expected_min={expected_min!r} "
             f"expected_max={expected_max!r} tolerance={tolerance:.6g}",
         )
 
@@ -846,7 +850,7 @@ class TestContext:
             surface,
             np.ascontiguousarray(combined.faces, dtype=np.int64),
         )
-        deviation = float(math.sqrt(max(float(np.max(squared, initial=0.0)), 0.0)))
+        deviation = float(math.sqrt(max(float(np.max(np.asarray(squared), initial=0.0)), 0.0)))
         selector = _geometry_selector(part, shape)
         return self.expect_metric(
             name or f"symmetry_deviation({selector})",

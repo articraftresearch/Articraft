@@ -160,6 +160,19 @@ def test_geometry_checks_select_the_same_shape_in_a_placed_body() -> None:
             check("body", shape="missing")
 
 
+def test_expected_bounds_keep_world_coordinates_and_failure_details() -> None:
+    model = RigidBodyAssembly("bounds")
+    body = model.rigid_body("shelf")
+    add_box(body, "left", x=-1.0)
+    add_box(body, "right", x=1.0)
+    ctx = TestContext(model)
+    with ctx.state(model.physics_state({body: JointFrame(xyz=(2.0, 0.0, 0.0))})):
+        assert ctx.expect_bounds(minimum=(0.5, -0.5, -0.5), maximum=(3.5, 0.5, 0.5))
+        bounds = ctx.measure_geometry(body, shape="right").bounds
+        assert not ctx.expect_bounds(body, shape="right", maximum=(3.0, 0.5, 0.5))
+        assert f"bounds={bounds!r}" in str(ctx.report().failures[0])
+
+
 def test_world_bounds_transform_large_mesh_without_runtime_warnings() -> None:
     model = RigidBodyAssembly("large_mesh_transform")
     root = model.rigid_body("root")
