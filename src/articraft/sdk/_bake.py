@@ -21,15 +21,10 @@ class BakedTexture:
     uv: np.ndarray  # (face, corner, uv), in the source triangle order
 
 
-def _texels(uv: np.ndarray, size: int) -> Iterator[tuple[np.ndarray, ...]]:
-    """Yield covered pixel centers with face indices and barycentric weights.
-
-    Batch the bounding rectangles so that both dense meshes and large flat
-    triangles fit without allocating a full image per triangle. V points up.
-    """
-    triangles = uv * (size, -size) + (0, size)
-    lower = np.floor(triangles.min(axis=1)).astype(int).clip(0, size)
-    upper = np.ceil(triangles.max(axis=1)).astype(int).clip(0, size)
+def pixel_batches(lower: np.ndarray, upper: np.ndarray) -> Iterator[tuple[np.ndarray, ...]]:
+    """Visit pixels in face order, splitting even a single large rectangle across batches."""
+    if not len(lower):
+        return
     widths, heights = (upper - lower).T
     ends = np.cumsum(widths * heights)
     starts = ends - widths * heights
@@ -39,6 +34,19 @@ def _texels(uv: np.ndarray, size: int) -> Iterator[tuple[np.ndarray, ...]]:
         row, col = np.divmod(index - starts[faces], widths[faces])
         x = lower[faces, 0] + col
         y = lower[faces, 1] + row
+        yield y, x, faces
+
+
+def _texels(uv: np.ndarray, size: int) -> Iterator[tuple[np.ndarray, ...]]:
+    """Yield covered pixel centers with face indices and barycentric weights.
+
+    Batch the bounding rectangles so that both dense meshes and large flat
+    triangles fit without allocating a full image per triangle. V points up.
+    """
+    triangles = uv * (size, -size) + (0, size)
+    lower = np.floor(triangles.min(axis=1)).astype(int).clip(0, size)
+    upper = np.ceil(triangles.max(axis=1)).astype(int).clip(0, size)
+    for y, x, faces in pixel_batches(lower, upper):
         a, b, c = triangles[faces].transpose(1, 2, 0)
         dx, dy = x + 0.5 - a[0], y + 0.5 - a[1]
         bx, by = b - a
