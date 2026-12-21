@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TypeAlias
 
 import fcl
@@ -53,9 +54,16 @@ class CollisionQuery:
 class _CollisionEntry:
     part_name: str
     shape_name: str
-    obj: object
     bounds: Bounds
     world_mesh: trimesh.Trimesh
+    transformed: object | None = None
+
+    @cached_property
+    def obj(self) -> object:
+        # Assemblies bring a transformed tree. World meshes need one only after the bounds test.
+        if self.transformed is not None:
+            return self.transformed
+        return fcl.CollisionObject(_mesh_to_bvh(self.world_mesh), fcl.Transform())
 
 
 def mesh_overlaps(
@@ -80,7 +88,6 @@ def mesh_overlaps(
         _CollisionEntry(
             part_name=part,
             shape_name=str(index),
-            obj=fcl.CollisionObject(_mesh_to_bvh(mesh), fcl.Transform()),
             bounds=_points_bounds(mesh.vertices),
             world_mesh=mesh,
         )

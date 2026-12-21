@@ -302,7 +302,7 @@ class MeshCollisionKernel:
         return _CollisionEntry(
             part_name=part_name,
             shape_name=shape_name,
-            obj=fcl.CollisionObject(local_mesh.fcl_model, _fcl_transform(transform)),
+            transformed=fcl.CollisionObject(local_mesh.fcl_model, _fcl_transform(transform)),
             bounds=_points_bounds(world_mesh.vertices),
             world_mesh=world_mesh,
         )
