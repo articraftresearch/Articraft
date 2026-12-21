@@ -904,24 +904,22 @@ def _normal_data(mesh, crease_angle: float) -> tuple[np.ndarray, str]:
     vertex_faces = np.asarray(mesh.vertex_faces, dtype=np.int64)
     face_areas = np.asarray(mesh.area_faces, dtype=np.float64)
     cosine = math.cos(crease_angle)
-    # Every corner's candidate faces at once: (face, corner, neighbor), with
-    # trimesh's -1 padding masked out. A corner averages the area-weighted
-    # normals of the neighbors within the crease angle of its own face.
-    adjacent = vertex_faces[faces]
-    valid = adjacent >= 0
-    safe = np.where(valid, adjacent, 0)
-    neighbor_normals = face_normals[safe]
-    aligned = valid & (np.einsum("fcnj,fj->fcn", neighbor_normals, face_normals) >= cosine)
-    weights = np.where(aligned, face_areas[safe], 0.0)
-    corner_normals = np.einsum("fcnj,fcn->fcj", neighbor_normals, weights)
-    lengths = np.linalg.norm(corner_normals, axis=2)
+    # Group corners by vertex degree. One fan hub must not pad every corner to its width.
+    vertices = faces.ravel()
+    degrees = np.count_nonzero(vertex_faces >= 0, axis=1)[vertices]
+    normals = np.empty((len(vertices), 3), dtype=np.float64)
+    for degree in np.unique(degrees):
+        corners = np.flatnonzero(degrees == degree)
+        neighbors = vertex_faces[vertices[corners], :degree]
+        adjacent = face_normals[neighbors]
+        aligned = np.einsum("cnj,cj->cn", adjacent, face_normals[corners // 3]) >= cosine
+        weights = np.where(aligned, face_areas[neighbors], 0.0)
+        normals[corners] = np.einsum("cnj,cn->cj", adjacent, weights)
+    lengths = np.linalg.norm(normals, axis=1)
     flat = lengths <= 1e-14
-    corner_normals = np.where(
-        flat[..., None],
-        np.broadcast_to(face_normals[:, None, :], corner_normals.shape),
-        corner_normals / np.where(flat, 1.0, lengths)[..., None],
-    )
-    return corner_normals.reshape((-1, 3)).astype(np.float32), UsdGeom.Tokens.faceVarying
+    normals[flat] = face_normals[np.flatnonzero(flat) // 3]
+    normals /= np.where(flat, 1.0, lengths)[:, None]
+    return normals.astype(np.float32), UsdGeom.Tokens.faceVarying
 
 
 def _body_state_payload(body: RigidBody) -> dict[str, object]:

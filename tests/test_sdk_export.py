@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 import pytest
+import trimesh
 from build123d import Box, Pos
 from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdValidation
 
@@ -91,6 +92,19 @@ def test_export_keeps_vertex_order_and_normal_interpolation(tmp_path, crease: fl
         assert mesh.GetNormalsInterpolation() == "vertex"
         normals = source.vertex_normals
     np.testing.assert_array_equal(mesh.GetNormalsAttr().Get(), normals.astype(np.float32))
+
+
+def test_crease_normals_keep_face_order_at_a_fan_and_its_rim() -> None:
+    mesh = trimesh.creation.cylinder(radius=0.1, height=0.15, sections=65)
+    normals, interpolation = export_module._normal_data(mesh, math.pi / 4)
+    assert interpolation == "faceVarying"
+    for index, vertex in enumerate(mesh.faces.ravel()):
+        own = mesh.face_normals[index // 3]
+        neighbors = mesh.vertex_faces[vertex]
+        faces = neighbors[neighbors >= 0]
+        smooth = faces[mesh.face_normals[faces] @ own >= math.cos(math.pi / 4)]
+        weighted = mesh.face_normals[smooth].T @ mesh.area_faces[smooth]
+        np.testing.assert_allclose(normals[index], weighted / np.linalg.norm(weighted), atol=1e-7)
 
 
 def test_export_preserves_numbered_usdz_outputs(tmp_path) -> None:
