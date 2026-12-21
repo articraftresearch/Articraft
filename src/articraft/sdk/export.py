@@ -26,6 +26,7 @@ from pxr import (  # pyright: ignore[reportAttributeAccessIssue]
     UsdShade,  # pyright: ignore[reportAttributeAccessIssue]
     UsdUtils,
     UsdValidation,
+    Vt,
 )
 
 from articraft.sdk import ambientcg
@@ -328,20 +329,18 @@ def _write_body_geometry(
                 continue
 
             trimesh_obj = geometry_to_trimesh(shape.geometry, mesh_tolerance)
-            points, faces = _mesh_arrays(trimesh_obj)
             normals, normal_interpolation = _normal_data(
                 trimesh_obj,
                 _normal_crease_angle(shape.geometry),
             )
-            mesh = UsdGeom.Mesh.Define(stage, mesh_path)
-            mesh.CreatePointsAttr(points)
-            mesh.CreateFaceVertexCountsAttr([3] * len(faces))
-            mesh.CreateFaceVertexIndicesAttr([index for face in faces for index in face])
-            mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-            mesh.CreateExtentAttr(UsdGeom.Mesh.ComputeExtent(points))
-            mesh.CreateNormalsAttr([Gf.Vec3f(*normal) for normal in normals.tolist()])
-            mesh.SetNormalsInterpolation(normal_interpolation)
-            mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
+            mesh = _write_mesh(
+                stage,
+                mesh_path,
+                trimesh_obj.vertices,
+                trimesh_obj.faces,
+                normals,
+                normal_interpolation,
+            )
             _attrs(mesh.GetPrim(), {"name": shape.name, **_substance_attrs(shape)})
             _write_collision(mesh, trimesh_obj)
             _write_physics_material(
@@ -360,7 +359,7 @@ def _write_body_geometry(
                     primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
                         "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
                     )
-                    primvar.Set([Gf.Vec2f(*uv) for uv in baked.uv.reshape(-1, 2).tolist()])  # pyright: ignore[reportAttributeAccessIssue]
+                    primvar.Set(Vt.Vec2fArray.FromNumpy(baked.uv.reshape(-1, 2)))  # pyright: ignore[reportAttributeAccessIssue]
                     # The atlas already includes the base color beneath transparent pixels.
                     display = display.but(color=(1, 1, 1, display.opacity))
                     maps = ambientcg.TextureSet(path.stem, str(baked.pixels.shape[0]), path)
@@ -400,27 +399,12 @@ def _write_textured_shape(
         trimesh_obj,
         _normal_crease_angle(shape.geometry),
     )
-    gf_points = [Gf.Vec3f(*point) for point in points.tolist()]
-
-    mesh = UsdGeom.Mesh.Define(stage, mesh_path)
-    mesh.CreatePointsAttr(gf_points)
-    mesh.CreateFaceVertexCountsAttr([3] * len(faces))
-    mesh.CreateFaceVertexIndicesAttr(faces.reshape(-1).tolist())
-    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-    mesh.CreateExtentAttr(UsdGeom.Mesh.ComputeExtent(gf_points))
-    mesh.CreateNormalsAttr([Gf.Vec3f(*normal) for normal in normals.tolist()])
-    mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    mesh = _write_mesh(stage, mesh_path, points, faces, normals, UsdGeom.Tokens.vertex)
     _write_collision(mesh, trimesh_obj)
-    mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
     primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
         "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex
     )
-    primvar.Set(  # pyright: ignore[reportAttributeAccessIssue]
-        [
-            Gf.Vec2f(*uv)  # pyright: ignore[reportAttributeAccessIssue]
-            for uv in uvs.tolist()
-        ]
-    )
+    primvar.Set(Vt.Vec2fArray.FromNumpy(uvs))  # pyright: ignore[reportAttributeAccessIssue]
 
     tint = material.base_color[:3]
     mesh.CreateDisplayColorAttr([Gf.Vec3f(*tint)])
@@ -879,15 +863,29 @@ def _attrs(prim: Usd.Prim, values: dict[str, object]) -> None:
         prim.CreateAttribute(f"articraft:{name}", types[type(value)], custom=True).Set(value)
 
 
-def _mesh_arrays(
-    mesh,
-) -> tuple[list[Gf.Vec3f], list[tuple[int, int, int]]]:
-    if mesh.vertices.size == 0 or mesh.faces.size == 0:
+def _write_mesh(
+    stage: Usd.Stage,
+    path: str,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    normals: np.ndarray,
+    interpolation: str,
+) -> UsdGeom.Mesh:
+    """Send whole arrays to USD instead of a Python object per corner."""
+    if not vertices.size or not faces.size:
         raise TypeError("shape produced no USD mesh triangles")
-    return (
-        [Gf.Vec3f(float(x), float(y), float(z)) for x, y, z in mesh.vertices],
-        [(int(face[0]), int(face[1]), int(face[2])) for face in mesh.faces],
-    )
+    points = Vt.Vec3fArray.FromNumpy(np.asarray(vertices, dtype=np.float32))
+    indices = Vt.IntArray.FromNumpy(np.asarray(faces, dtype=np.int32).ravel())
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.CreatePointsAttr(points)
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray(len(faces), 3))
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    mesh.CreateExtentAttr(UsdGeom.Mesh.ComputeExtent(points))
+    mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(normals))
+    mesh.SetNormalsInterpolation(interpolation)
+    mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
+    return mesh
 
 
 def _normal_crease_angle(geometry: Geometry) -> float:
