@@ -1,5 +1,21 @@
 from __future__ import annotations
 
+from enum import StrEnum
+
+
+class FailureKind(StrEnum):
+    """Failure category shared by SDK checks and the parent's compile feedback."""
+
+    MODEL_VALIDITY = "model_validity"
+    MESH_HEALTH = "mesh_health"
+    ISOLATED_PART = "isolated_part"
+    DISCONNECTED_GEOMETRY = "disconnected_geometry"
+    OVERLAP = "overlap"
+    CONTACT = "contact"
+    ARTICULATION_SEPARATION = "articulation_separation"
+    MISSING_MASS = "missing_mass"
+    AUTHORED = "authored"
+
 
 class MiniArticraftError(Exception):
     """Base error for articraft."""

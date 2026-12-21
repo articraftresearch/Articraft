@@ -37,3 +37,25 @@ def test_compile_results_still_reach_the_agent_as_feedback(tmp_path: Path) -> No
     assert feedback.startswith("<compile_signals>")
     assert "test failure" in feedback
     assert context.consecutive_compile_failures == 1
+
+
+def test_formatting_worker_results_keeps_cad_out_of_the_parent() -> None:
+    code = """
+import sys
+from articraft.agent.workspace.local import _finalize_payload
+from articraft.compiler.feedback import render_compile_report
+
+for raw in [
+    {"status": "success", "test_report": {"checks_run": 1}},
+    {"status": "error", "error": "worker timeout"},
+    {"status": "error", "test_report": {"failures": [{"name": "example", "kind": "contact"}]}},
+]:
+    payload = _finalize_payload(raw, stderr="", returncode=0)
+    text = render_compile_report(payload["compile_report"])["signals_text"]
+    if raw.get("test_report", {}).get("failures"):
+        assert "exact_contact_gap" in text, text
+
+heavy = {"articraft.sdk.testing", "build123d", "OCP", "fcl", "trimesh"}
+assert not heavy.intersection(sys.modules), heavy.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

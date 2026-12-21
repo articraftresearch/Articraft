@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from articraft.compiler.result import CompilePayload
-from articraft.sdk import FailureKind, TestReport
+from articraft.sdk.errors import FailureKind
 
 Severity = Literal["failure", "warning", "note"]
 Status = Literal["success", "failure"]
@@ -767,8 +767,9 @@ def _bundle_from_dict(value: dict[str, Any]) -> CompileSignalBundle:
 
 
 def _report_dict(value: object) -> dict[str, Any] | None:
-    if isinstance(value, TestReport):
-        return asdict(value)
-    if isinstance(value, dict):
+    if value is None or isinstance(value, dict):
         return value
-    return None
+    # A worker sends JSON. Only an in-process test report needs the geometry SDK.
+    from articraft.sdk.testing import TestReport
+
+    return asdict(value) if isinstance(value, TestReport) else None

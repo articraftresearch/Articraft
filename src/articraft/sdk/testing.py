@@ -5,7 +5,6 @@ import statistics
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -43,33 +42,13 @@ from articraft.sdk.assembly import (
     _frame_matrix,
 )
 from articraft.sdk.bodies import Geometry, RigidBody, RigidBodyRef
-from articraft.sdk.errors import LoopClosureError, ValidationError
+from articraft.sdk.errors import FailureKind, LoopClosureError, ValidationError
 from articraft.sdk.frames import BodyFrame
 from articraft.sdk.mass import resolve_mass
 from articraft.sdk.materials import LIBRARY
 
 DEFAULT_MESH_TOLERANCE = 0.001
 DEFAULT_CONTACT_TOLERANCE = 1e-6
-
-
-class FailureKind(StrEnum):
-    """Machine-readable category of a recorded test failure.
-
-    The producer (the check method) assigns the kind when recording; consumers
-    such as the compile-signal pipeline map it directly to guidance instead of
-    re-classifying failure prose. Authored checks via ``check()``/``fail()``
-    always record ``AUTHORED``.
-    """
-
-    MODEL_VALIDITY = "model_validity"
-    MESH_HEALTH = "mesh_health"
-    ISOLATED_PART = "isolated_part"
-    DISCONNECTED_GEOMETRY = "disconnected_geometry"
-    OVERLAP = "overlap"
-    CONTACT = "contact"
-    ARTICULATION_SEPARATION = "articulation_separation"
-    MISSING_MASS = "missing_mass"
-    AUTHORED = "authored"
 
 
 @dataclass(frozen=True)
