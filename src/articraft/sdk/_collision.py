@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import product
 from typing import TypeAlias
 
 import fcl
@@ -162,13 +163,10 @@ class MeshCollisionKernel:
         max_contacts: int = 16,
     ) -> DistanceFinding:
         pairs = self._entry_pairs(part_a, part_b, shape_a, shape_b, pose)
-        distances = [
-            _distance_entries(entry_a, entry_b, max_contacts=max_contacts)
-            for entry_a, entry_b in pairs
-        ]
-        if not distances:
+        nearest = _nearest(pairs, max_contacts)
+        if nearest is None:
             raise ValidationError("geometry selectors must identify two different shapes")
-        return min(distances, key=lambda item: item.distance)
+        return nearest
 
     def pair_distances(
         self,
@@ -184,14 +182,10 @@ class MeshCollisionKernel:
         results: list[DistanceFinding] = []
         for index, part_a in enumerate(parts):
             for part_b in parts[index + 1 :]:
-                distances = [
-                    _distance_entries(entry_a, entry_b, max_contacts=max_contacts)
-                    for entry_a in by_part[part_a]
-                    for entry_b in by_part[part_b]
-                ]
-                if not distances:
+                nearest = _nearest(product(by_part[part_a], by_part[part_b]), max_contacts)
+                if nearest is None:
                     raise ValidationError("parts must contain geometry")
-                results.append(min(distances, key=lambda item: item.distance))
+                results.append(nearest)
         return results
 
     def meaningful_overlaps(
@@ -380,6 +374,29 @@ def _remember_nearest(
     current = nearest.get(index)
     if current is None or distance < current[1]:
         nearest[index] = (other_index, distance)
+
+
+def _nearest(
+    pairs: Iterable[tuple[_CollisionEntry, _CollisionEntry]], max_contacts: int
+) -> DistanceFinding | None:
+    """Keep the first minimum. An axis gap bounds the separation from below."""
+    best = None
+    for a, b in pairs:
+        if best is not None and _farther(a.bounds, b.bounds, best.distance):
+            continue
+        finding = _distance_entries(a, b, max_contacts=max_contacts)
+        if best is None or finding.distance < best.distance:
+            best = finding
+    return best
+
+
+def _farther(a: Bounds, b: Bounds, distance: float) -> bool:
+    # Leave room for transform roundoff between the world mesh and FCL.
+    for low_a, high_a, low_b, high_b in zip(*a, *b, strict=True):
+        margin = 1e-6 * max(1.0, abs(low_a), abs(high_a), abs(low_b), abs(high_b))
+        if max(low_a - high_b, low_b - high_a) > distance + margin:
+            return True
+    return False
 
 
 def _distance_entries(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from unittest.mock import patch
 
 import pytest
 from build123d import Axis, Box, Pos
@@ -20,6 +21,7 @@ from articraft.sdk import (
     RigidBodyAssembly,
     SphereGeometry,
     TestContext,
+    _collision,
 )
 
 
@@ -124,6 +126,36 @@ def test_named_shape_queries_and_world_bounds() -> None:
 
     with pytest.raises(ValidationError, match="unknown shape"):
         ctx.shape_world_bounds("root", "missing")
+
+
+def test_closest_shapes_keep_the_first_tie_and_skip_only_impossible_pairs() -> None:
+    model = RigidBodyAssembly("nearest")
+    a, b = model.rigid_body("a"), model.rigid_body("b")
+    add_box(a, "origin")
+    for name, x in (("first", 4.0), ("far", 6.0), ("near", 2.0), ("tie", -2.0)):
+        add_box(b, name, x=x)
+    fixed(model, "attach", a, b)
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    expected = kernel.distance_between("a", "b", {}, shape_b="near")
+    with patch.object(_collision, "_distance_entries", wraps=_collision._distance_entries) as query:
+        assert kernel.distance_between("a", "b", {}) == expected
+        assert kernel.pair_distances({}) == [expected]
+    assert query.call_count == 6  # Both searches skip only "far".
+
+
+def test_closest_shapes_use_the_pose_and_keep_collision_contacts() -> None:
+    model = RigidBodyAssembly("moving")
+    a, b = model.rigid_body("a"), model.rigid_body("b")
+    add_box(a, "origin")
+    add_box(b, "handle", x=2.0)
+    add_box(b, "panel", x=7.0)
+    model.joint("move", a.at(), b.at(), dofs=(JointDOF(JointAxis.TRANS_X),))
+    ctx = TestContext(model)
+    assert ctx.distance_between(a, b).shape_b == "handle"
+    with ctx.pose({"move": -6.5}):
+        nearest = ctx.distance_between(a, b)
+        assert nearest.shape_b == "panel"
+        assert nearest.collided and nearest.contacts
 
 
 def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
