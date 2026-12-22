@@ -654,8 +654,16 @@ class RoundedBoxGeometry(MeshGeometry):
 
 def _rounded_box(size: Vec3, radius: float, steps: int) -> tuple[np.ndarray, np.ndarray]:
     """Project six welded grids onto a sphere and separate the octants by the flat spans."""
-    axis = np.arange(-steps - 1, steps + 2)
-    axis = axis[axis != 0]
+    from articraft.sdk._mesh.health import DEFAULT_SLIVER_QUALITY
+
+    # A fillet chord can be as short as radius / (2 * steps). Split long flats
+    # so their triangles meet the same quality floor as the curved patches.
+    chord = radius / (2 * steps)
+    target = math.sqrt(3) * chord / DEFAULT_SLIVER_QUALITY
+    spans = math.ceil(max(size) / max(target, max(size) / steps))
+    flat = np.arange(-spans, spans + 1, 2) / spans
+    edge = np.arange(2, steps + 2)
+    axis = np.concatenate((-edge[::-1], flat, edge))
     u, v = np.meshgrid(axis, axis, indexing="ij")
     w = np.full_like(u, steps + 1)
     patches = []
@@ -663,9 +671,9 @@ def _rounded_box(size: Vec3, radius: float, steps: int) -> tuple[np.ndarray, np.
         face = np.stack((sign * u, v, sign * w), axis=-1).reshape(-1, 3)
         patches.extend(np.roll(face, shift, axis=1) for shift in range(3))
     grid, ids = np.unique(np.concatenate(patches), axis=0, return_inverse=True)
-    signs = np.sign(grid)
-    normal = grid - signs
-    vertices = signs * (np.asarray(size) / 2 - radius)
+    inner = np.clip(grid, -1, 1)
+    normal = grid - inner
+    vertices = inner * (np.asarray(size) / 2 - radius)
     vertices += radius * normal / np.linalg.norm(normal, axis=1, keepdims=True)
 
     # Use the outward diagonal in each quadrant to keep the surface convex.

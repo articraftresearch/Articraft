@@ -123,17 +123,19 @@ def test_primitive_builders_make_watertight_solids(geometry: MeshGeometry) -> No
 
 
 @pytest.mark.parametrize(
-    ("size", "radius"),
+    ("size", "radius", "angle"),
     [
-        ((0.010, 0.005, 0.002), 0.0008),
-        ((0.6, 0.004, 0.48), 0.0016),
-        ((0.050, 0.050, 0.050), 0.024),
+        ((0.010, 0.005, 0.002), 0.0008, 0.32),
+        ((0.6, 0.004, 0.48), 0.0016, 0.32),
+        ((0.050, 0.050, 0.050), 0.024, 0.32),
+        ((0.8, 0.020, 1.8), 0.003, 0.08),
+        ((0.4, 0.4, 0.008), 0.0005, 0.08),
     ],
 )
 def test_rounded_box_has_convex_connected_fillets(
-    size: tuple[float, float, float], radius: float
+    size: tuple[float, float, float], radius: float, angle: float
 ) -> None:
-    shape = RoundedBoxGeometry(size, radius, angular_tolerance=0.32)
+    shape = RoundedBoxGeometry(size, radius, angular_tolerance=angle)
     assert analyze_mesh_health(shape).healthy
     mesh = shape.to_trimesh()
     assert mesh.is_volume and mesh.is_convex and mesh.euler_number == 2
