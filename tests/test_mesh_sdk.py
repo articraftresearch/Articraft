@@ -122,6 +122,44 @@ def test_primitive_builders_make_watertight_solids(geometry: MeshGeometry) -> No
     assert geometry.is_watertight
 
 
+@pytest.mark.parametrize(
+    ("size", "radius"),
+    [
+        ((0.010, 0.005, 0.002), 0.0008),
+        ((0.6, 0.004, 0.48), 0.0016),
+        ((0.050, 0.050, 0.050), 0.024),
+    ],
+)
+def test_rounded_box_has_convex_connected_fillets(
+    size: tuple[float, float, float], radius: float
+) -> None:
+    shape = RoundedBoxGeometry(size, radius, angular_tolerance=0.32)
+    assert analyze_mesh_health(shape).healthy
+    mesh = shape.to_trimesh()
+    assert mesh.is_volume and mesh.is_convex and mesh.euler_number == 2
+    np.testing.assert_allclose(mesh.extents, size, atol=1e-12)
+
+    # The rounded surface is one radius from the inner box, including at the corners.
+    inner = np.asarray(size) / 2 - radius
+    samples = np.vstack(
+        (mesh.vertices, mesh.triangles_center, mesh.vertices[mesh.edges_unique].mean(axis=1))
+    )
+    distance = np.linalg.norm(np.maximum(np.abs(samples) - inner, 0), axis=1)
+    np.testing.assert_allclose(distance, radius, atol=0.00002, rtol=0)
+
+
+def test_rounded_box_density_follows_linear_and_angular_tolerances() -> None:
+    size = (0.08, 0.05, 0.04)
+    coarse = RoundedBoxGeometry(size, 0.008, angular_tolerance=0.32)
+    angular = RoundedBoxGeometry(size, 0.008, angular_tolerance=0.1)
+    fine = RoundedBoxGeometry(size, 0.008, tolerance=0.000003, angular_tolerance=0.32)
+    assert len(coarse.faces) < len(angular.faces) < len(fine.faces)
+    with pytest.raises(ValueError, match="tolerances"):
+        RoundedBoxGeometry(size, 0.008, angular_tolerance=0.0)
+    with pytest.raises(ValueError, match="tolerances"):
+        RoundedBoxGeometry(size, 0.008, tolerance=math.inf)
+
+
 def test_smooth_form_primitives_expose_shape_and_density_controls() -> None:
     rounded = RoundedBoxGeometry(
         (0.1, 0.06, 0.04),

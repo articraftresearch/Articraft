@@ -243,9 +243,11 @@ This builder creates flat faces with tangent rounded edges and corners. `size`
 contains the full centered extents. `radius` must be positive and less than
 half the smallest size.
 
-The two tolerances control the final mesh density. Linear tolerance uses
-meters. Angular tolerance uses radians. Smaller values follow the rounded
-surface more closely and produce more triangles.
+Rounded boxes use a mesh directly. The flat spans connect tangent circular
+edges and spherical corners. Linear tolerance bounds the surface error in
+meters, with a maximum of 0.02 mm. Angular tolerance limits the angle
+between neighboring sample directions in radians. Tightening either can
+increase the triangle count.
 
 ```python
 housing = RoundedBoxGeometry(

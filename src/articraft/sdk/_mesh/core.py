@@ -632,8 +632,6 @@ class RoundedBoxGeometry(MeshGeometry):
         tolerance: float = 0.0005,
         angular_tolerance: float = 0.08,
     ):
-        from build123d import Box
-
         dimensions = _vec3(size, name="size")
         if any(value <= 0.0 for value in dimensions):
             raise ValueError("rounded box size values must be positive")
@@ -642,14 +640,44 @@ class RoundedBoxGeometry(MeshGeometry):
             raise ValueError("rounded box radius must be finite and positive")
         if radius >= min(dimensions) * 0.5:
             raise ValueError("rounded box radius must be less than half its smallest size")
-        box = Box(*dimensions)
-        rounded = box.fillet(radius, box.edges())
-        converted = build123d_to_mesh(
-            rounded,
-            tolerance=tolerance,
-            angular_tolerance=angular_tolerance,
+        if not all(math.isfinite(v) and v > 0 for v in (tolerance, angular_tolerance)):
+            raise ValueError("tessellation tolerances must be positive")
+        # On a unit cube face each cell's centre is within 1/(sqrt(2)*steps)
+        # of its corners. Normalizing only shortens that chord.
+        error = min(tolerance, 0.00002)
+        steps = math.ceil(
+            max(8, math.pi / (2 * angular_tolerance), 0.5 * math.sqrt(radius / error))
         )
-        super().__init__(converted.vertices, converted.faces)
+        vertices, faces = _rounded_box(dimensions, radius, steps)
+        super().__init__(vertices.tolist(), faces.tolist())
+
+
+def _rounded_box(size: Vec3, radius: float, steps: int) -> tuple[np.ndarray, np.ndarray]:
+    """Project six welded grids onto a sphere and separate the octants by the flat spans."""
+    axis = np.arange(-steps - 1, steps + 2)
+    axis = axis[axis != 0]
+    u, v = np.meshgrid(axis, axis, indexing="ij")
+    w = np.full_like(u, steps + 1)
+    patches = []
+    for sign in (1, -1):
+        face = np.stack((sign * u, v, sign * w), axis=-1).reshape(-1, 3)
+        patches.extend(np.roll(face, shift, axis=1) for shift in range(3))
+    grid, ids = np.unique(np.concatenate(patches), axis=0, return_inverse=True)
+    signs = np.sign(grid)
+    normal = grid - signs
+    vertices = signs * (np.asarray(size) / 2 - radius)
+    vertices += radius * normal / np.linalg.norm(normal, axis=1, keepdims=True)
+
+    # Use the outward diagonal in each quadrant to keep the surface convex.
+    index = np.arange(u.size).reshape(u.shape)
+    a, b = index[:-1, :-1], index[1:, :-1]
+    c, d = index[1:, 1:], index[:-1, 1:]
+    triangles = np.where(
+        (u[:-1, :-1] * v[:-1, :-1] < 0)[..., None],
+        np.stack((a, b, d, d, b, c), axis=-1),
+        np.stack((a, b, c, a, c, d), axis=-1),
+    )
+    return vertices, ids.reshape(6, -1)[:, triangles].reshape(-1, 3)
 
 
 class CylinderGeometry(MeshGeometry):
