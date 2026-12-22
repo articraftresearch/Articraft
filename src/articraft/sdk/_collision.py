@@ -122,6 +122,15 @@ class MeshCollisionKernel:
         transforms = self.world_transforms(pose)
         return self._selector_entries(part_name, shape_name, transforms)[0].bounds
 
+    def shape_spans(self, pose: Pose) -> list[tuple[str, str, float]]:
+        """Longest world-axis span of each shape, solving the pose once."""
+        spans: list[tuple[str, str, float]] = []
+        for entry in self._all_entries(pose):
+            low, high = entry.bounds
+            span = max(high[i] - low[i] for i in range(3))
+            spans.append((entry.part_name, entry.shape_name, span))
+        return spans
+
     def world_transforms(self, pose: Pose) -> dict[str, Mat4]:
         """Where every body sits, for a pose keyed by joint or by DOF."""
 
@@ -215,7 +224,7 @@ class MeshCollisionKernel:
         overlap_volume_tol: float,
         max_contacts: int = 16,
     ) -> list[CollisionQuery]:
-        entries = self._all_entries(pose)
+        entries = list(self._all_entries(pose))
         return _meaningful_overlaps(
             entries,
             overlap_tol=overlap_tol,
@@ -261,13 +270,11 @@ class MeshCollisionKernel:
             )
         return findings
 
-    def _all_entries(self, pose: Pose) -> list[_CollisionEntry]:
+    def _all_entries(self, pose: Pose) -> Iterable[_CollisionEntry]:
         transforms = self.world_transforms(pose)
-        return [
-            self._entry(part.name, shape.name, shape.geometry, transforms[part.name])
-            for part in self.resolved.rigid_bodies
-            for shape in part._iter_shapes()
-        ]
+        for part in self.resolved.rigid_bodies:
+            for shape in part._iter_shapes():
+                yield self._entry(part.name, shape.name, shape.geometry, transforms[part.name])
 
     def _selector_entries(
         self,

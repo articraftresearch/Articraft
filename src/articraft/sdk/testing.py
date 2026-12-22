@@ -44,7 +44,7 @@ from articraft.sdk.assembly import (
 from articraft.sdk.bodies import Geometry, RigidBody, RigidBodyRef
 from articraft.sdk.errors import FailureKind, LoopClosureError, ValidationError
 from articraft.sdk.frames import BodyFrame
-from articraft.sdk.mass import resolve_mass
+from articraft.sdk.mass import ResolvedMass, resolve_mass
 from articraft.sdk.materials import LIBRARY
 
 DEFAULT_MESH_TOLERANCE = 0.001
@@ -1249,17 +1249,14 @@ class TestContext:
         )
 
     def fail_if_parts_have_no_mass(self) -> bool:
-        """Every part must be weighable when physics is enabled.
+        """Require every shape to have a material or its body to have an explicit mass or density."""
+        return self._check_masses({})
 
-        A part is weighable when its shapes say what they are made of, or when the
-        part carries an explicit mass or density. Anything else would export a
-        silently invented weight.
-        """
-
+    def _check_masses(self, checked: dict[str, ResolvedMass]) -> bool:
         unresolved: list[str] = []
         for part in self.model.rigid_bodies:
             try:
-                resolve_mass(
+                checked[part.name] = resolve_mass(
                     part.mass_properties,
                     [
                         (geometry_to_trimesh(shape.geometry, self.mesh_tolerance), shape.material)
@@ -1458,12 +1455,7 @@ class TestContext:
         maximum = _non_negative(max_dimension, "max_dimension")
         ratio = _non_negative(outlier_ratio, "outlier_ratio")
         check_name = name or "warn_if_absurd_dimensions()"
-        spans: list[tuple[str, str, float]] = []
-        for part in self.model.rigid_bodies:
-            for shape in part._iter_shapes():
-                bounds = self.shape_world_bounds(part, shape.name)
-                span = max(bounds[1][axis] - bounds[0][axis] for axis in range(3))
-                spans.append((part.name, shape.name, span))
+        spans = self._kernel().shape_spans(self._placement())
         positive = [span for _part, _shape, span in spans if span > 0.0]
         median = statistics.median(positive) if positive else 0.0
         warnings: list[str] = []

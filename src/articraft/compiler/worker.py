@@ -22,7 +22,8 @@ from articraft.sdk import (
     TestMetric,
     TestReport,
 )
-from articraft.sdk.export import export_assembly
+from articraft.sdk.export import _export_assembly, export_assembly
+from articraft.sdk.mass import ResolvedMass
 
 T = TypeVar("T", bound=Hashable)
 _COMPILE_PROGRESS_FILE = ".compile-progress.json"
@@ -199,11 +200,14 @@ def _compile_workspace(
             tracker.set_model(object_model)
             with tracker.phase("running authored tests"):
                 authored_report = _run_required_tests(globals_dict)
+            # Authored tests can change the model. Only share the subsequent baseline's masses.
+            checked_masses: dict[str, ResolvedMass] = {}
             baseline_report, result.model_summary = _run_baseline_tests(
                 object_model,
                 authored_report,
                 tracker=tracker,
                 physics_enabled=physics_enabled,
+                checked_masses=checked_masses,
             )
             test_report = _merge_test_reports(authored_report, baseline_report)
             result.test_report = _serialize_test_report(
@@ -211,7 +215,7 @@ def _compile_workspace(
                 compiler_failure_names={failure.name for failure in baseline_report.failures},
             )
             with tracker.phase("exporting and validating the USDZ file"):
-                export_result = export_assembly(object_model, export_dir)
+                export_result = _export_assembly(object_model, export_dir, checked_masses)
             result.manifest = str(export_result.manifest)
             result.usdz = str(export_result.usdz)
             audit = export_result.audit
@@ -280,6 +284,7 @@ def _run_baseline_tests(
     *,
     tracker: _CompileTracker,
     physics_enabled: bool = False,
+    checked_masses: dict[str, ResolvedMass] | None = None,
 ) -> tuple[TestReport, str]:
     """Run the compiler's own checks; also describe the model once it is valid."""
     ctx = TestContext(obj)
@@ -316,7 +321,7 @@ def _run_baseline_tests(
         ctx.fail_if_mesh_unhealthy()
     if physics_enabled:
         with tracker.phase("checking part mass properties"):
-            ctx.fail_if_parts_have_no_mass()
+            ctx._check_masses(checked_masses if checked_masses is not None else {})
     with tracker.phase("checking for isolated parts"):
         ctx.fail_if_isolated_parts()
     with tracker.phase("checking for disconnected geometry"):

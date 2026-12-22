@@ -689,6 +689,20 @@ def _swing_arm() -> RigidBodyAssembly:
     return model
 
 
+def test_scale_check_solves_each_pose_once_for_all_shapes() -> None:
+    ctx = TestContext(_swing_arm())
+    kernel = ctx._kernel()
+    with patch.object(kernel, "world_transforms", wraps=kernel.world_transforms) as solve:
+        assert ctx.warn_if_absurd_dimensions(max_dimension=1.2)
+        assert not ctx.report().warnings
+        with ctx.pose(hinge=0.5):
+            assert ctx.warn_if_absurd_dimensions(max_dimension=1.2)
+        assert ctx.report().warnings == (
+            "Scale warning:\nabsurd dimension: 'arm'/'body' spans 1.357m",
+        )
+        assert solve.call_count == 2
+
+
 def test_failed_pose_leaves_an_enclosing_state_intact() -> None:
     model = RigidBodyAssembly("state_guard")
     body = model.rigid_body("body")

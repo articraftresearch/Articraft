@@ -6,7 +6,7 @@ import json
 import math
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -111,6 +111,19 @@ def export_assembly(
 ) -> AssemblyExportResult:
     """Publish a rigid-body graph as a validated USDZ package and manifest v2."""
 
+    return _export_assembly(
+        assembly, output_dir, {}, mesh_tolerance=mesh_tolerance, textured=textured
+    )
+
+
+def _export_assembly(
+    assembly: RigidBodyAssembly,
+    output_dir: Path | str,
+    checked_masses: Mapping[str, ResolvedMass],
+    *,
+    mesh_tolerance: float = DEFAULT_MESH_TOLERANCE,
+    textured: bool = False,
+) -> AssemblyExportResult:
     if not isinstance(assembly, RigidBodyAssembly):
         raise TypeError("export_assembly requires a RigidBodyAssembly")
     resolved = assembly.resolve()
@@ -124,6 +137,7 @@ def export_assembly(
             resolved,
             usdz,
             mesh_tolerance,
+            checked_masses,
             textured=textured,
         )
         audit = _audit_assembly_usdz(resolved, usdz, mesh_tolerance)
@@ -183,6 +197,7 @@ def _write_assembly_usdz(
     resolved: ResolvedRigidBodyAssembly,
     path: Path,
     mesh_tolerance: float,
+    checked_masses: Mapping[str, ResolvedMass],
     *,
     textured: bool = False,
 ) -> tuple[TextureExportReport, dict[str, dict[str, object]]]:
@@ -218,6 +233,7 @@ def _write_assembly_usdz(
             resolved.rigid_bodies,
             transforms,
             mesh_tolerance,
+            checked_masses,
             textured=textured,
             asset_dir=Path(temp_dir),
         )
@@ -250,6 +266,7 @@ def _write_body_geometry(
     bodies,
     transforms: dict[str, np.ndarray],
     mesh_tolerance: float,
+    checked_masses: Mapping[str, ResolvedMass],
     *,
     textured: bool = False,
     asset_dir: Path | None = None,
@@ -281,7 +298,7 @@ def _write_body_geometry(
         part_prim = UsdGeom.Xform.Define(stage, part_path).GetPrim()
         _attrs(part_prim, {"name": part.name})
         _write_body_state(UsdPhysics.RigidBodyAPI.Apply(part_prim), part.body_state)
-        resolved_mass = _resolve_part_mass(part, mesh_tolerance)
+        resolved_mass = checked_masses.get(part.name) or _resolve_part_mass(part, mesh_tolerance)
         if resolved_mass is not None:
             _write_mass(part_prim, resolved_mass)
             masses[part.name] = _mass_entry(part, resolved_mass)
