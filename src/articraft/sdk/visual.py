@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias, cast
@@ -10,7 +11,7 @@ import numpy as np
 import trimesh
 from PIL import Image, ImageDraw
 
-from articraft.sdk._bake import BakedTexture, bake_texture, pixel_batches
+from articraft.sdk._bake import BakedTexture, bake_texture, pixel_batches, pixel_runs
 from articraft.sdk._collision import MeshCollisionKernel
 from articraft.sdk._mesh.core import geometry_to_trimesh
 from articraft.sdk.assembly import WORLD, Joint, JointAxis, RigidBodyAssembly, _frame_matrix
@@ -584,10 +585,39 @@ def _raster_mesh(
                     perspective,
                 )
             continue
-        for y, x, faces in pixel_batches(lower, upper):
+        for y, x, faces in _face_pixels(xy, lower, upper):
             points = group[faces].transpose(1, 2, 0)
             inside, depth, _ = _coverage(points, x, y, perspective)
             _paint_closest(image, depth_buffer, y * width + x, faces, colors, inside, depth)
+
+
+def _face_pixels(
+    xy: np.ndarray, lower: np.ndarray, upper: np.ndarray
+) -> Iterator[tuple[np.ndarray, ...]]:
+    """Narrow the candidate rows of long diagonal faces before the exact coverage test."""
+    widths, heights = (upper - lower).T
+    rows = np.where(widths > 0, heights, 0)
+    if widths @ heights < max(4096, 5 * rows.sum()):
+        yield from pixel_batches(lower, upper)
+        return
+
+    # x - slope*y is bounded by its extrema at the vertices. Use the tallest edge.
+    x, y = xy.transpose(2, 0, 1)
+    i = np.arange(len(xy))
+    a, b = y.argmin(axis=1), y.argmax(axis=1)
+    slope = (x[i, b] - x[i, a]) / np.maximum(1, y[i, b] - y[i, a])
+    intercepts = x - slope[:, None] * y
+    left, right = intercepts.min(axis=1), intercepts.max(axis=1)
+    padding = 1 + 2 * _INSIDE_EPSILON * (right - left)
+    for faces, offsets in pixel_runs(rows):
+        py = lower[faces, 1] + offsets
+        shift = slope[faces] * (py + 0.5) - 0.5
+        begin = np.ceil(shift + left[faces] - padding[faces]).astype(int)
+        end = np.floor(shift + right[faces] + padding[faces]).astype(int) + 1
+        begin = np.maximum(begin, lower[faces, 0])
+        end = np.minimum(end, upper[faces, 0])
+        for line, col in pixel_runs(np.maximum(0, end - begin)):
+            yield py[line], begin[line] + col, faces[line]
 
 
 def _coverage(

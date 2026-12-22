@@ -6,16 +6,17 @@ import numpy as np
 import pytest
 import trimesh
 
-from articraft.sdk._bake import BakedTexture
-from articraft.sdk.visual import _raster_mesh, _RenderMesh
+from articraft.sdk._bake import BakedTexture, pixel_batches
+from articraft.sdk.visual import _face_pixels, _raster_mesh, _RenderMesh
 
 
 @pytest.mark.parametrize("perspective", [False, True])
-def test_small_faces_match_direct_raster_across_batches(perspective: bool) -> None:
+@pytest.mark.parametrize("span", [8, 22])
+def test_small_faces_match_direct_raster_across_batches(perspective: bool, span: int) -> None:
     rng = np.random.default_rng(1841)
     count = 9000
     triangles = rng.uniform(-8, 72, (count, 3, 3))
-    triangles[:, 1:, :2] = triangles[:, :1, :2] + rng.uniform(-8, 8, (count, 2, 2))
+    triangles[:, 1:, :2] = triangles[:, :1, :2] + rng.uniform(-span, span, (count, 2, 2))
     triangles[:, :, 2] = rng.uniform(0.5, 5, (count, 3))
     triangles[::20, 2] = triangles[::20, 1]
     shades = rng.uniform(0.4, 1, count)
@@ -52,3 +53,31 @@ def test_first_face_wins_depth_ties_including_previous_mesh_and_batch() -> None:
     assert tuple(image[0, 6]) == (50, 60, 70)
     assert tuple(image[3, 3]) == (50, 60, 70)
     assert np.isinf(depth[5, 5])
+
+
+def test_pixels_across_large_and_empty_rectangles() -> None:
+    sizes = np.array([[0, 8], [512, 256], [8, 0], [601, 512], [0, 0], [5, 2]])
+    lower = np.array([[7, 5]] * len(sizes))
+    batches = list(pixel_batches(lower, lower + sizes))
+    assert all(0 < len(batch[0]) <= 131072 for batch in batches)
+    y, x, faces = (np.concatenate(values) for values in zip(*batches, strict=True))
+    counts = sizes.prod(axis=1)
+    np.testing.assert_array_equal(faces, np.repeat(np.arange(len(sizes)), counts))
+    offset = np.arange(len(faces)) - (counts.cumsum() - counts)[faces]
+    np.testing.assert_array_equal(x, 7 + offset % sizes[faces, 0])
+    np.testing.assert_array_equal(y, 5 + offset // sizes[faces, 0])
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_thin_diagonal_keeps_exact_edge_centres_without_visiting_the_full_image(
+    descending: bool,
+) -> None:
+    edge = 4096
+    xy = np.array([[[0, 0], [edge, edge], [edge, edge - 0.1]]])
+    if descending:
+        xy[:, :, 0] = edge - xy[:, :, 0]
+    batches = _face_pixels(xy, np.array([[0, 0]]), np.array([[edge, edge]]))
+    y, x, _ = (np.concatenate(values) for values in zip(*batches, strict=True))
+    assert len(y) < 5 * edge
+    on_edge = (x + y == edge - 1) if descending else x == y
+    np.testing.assert_array_equal(y[on_edge], np.arange(edge))
