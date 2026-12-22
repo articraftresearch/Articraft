@@ -24,6 +24,8 @@ from articraft.compiler.worker import compile_run
 
 
 def main() -> int:
+    import build123d  # noqa: F401  # Warm CAD before the per-request clock starts.
+
     _emit({"ready": True})  # startup handshake: imports are done, requests are served
     for line in sys.stdin:
         run_dir = _parse_request(line)
