@@ -879,6 +879,40 @@ def _cap_connector(
 
 class LatheGeometry(MeshGeometry):
     @classmethod
+    def rounded_cylinder(
+        cls,
+        radius: float,
+        height: float,
+        rim_radius: float,
+        *,
+        tolerance: float = 0.00002,
+    ) -> LatheGeometry:
+        """Revolve a solid cylinder with tangent quarter-rounds at both ends."""
+        if not all(math.isfinite(v) and v > 0 for v in (radius, height, rim_radius, tolerance)):
+            raise ValueError("cylinder dimensions and tolerance must be finite and positive")
+        half = height / 2
+        if rim_radius >= min(radius, half):
+            raise ValueError("rim_radius must be less than the radius and half the height")
+
+        def quarter_steps(r: float) -> int:
+            # Split the chord error budget equally between the rim and the revolution.
+            angle = math.asin(math.sqrt(min(1.0, tolerance / (4 * r))))
+            return math.ceil(math.pi / (8 * angle))
+
+        steps = max(12, quarter_steps(rim_radius))
+        arc = []
+        for i in range(steps + 1):
+            angle = math.pi * i / (2 * steps)
+            arc.append(
+                (
+                    radius - rim_radius + rim_radius * math.cos(angle),
+                    half - rim_radius + rim_radius * math.sin(angle),
+                )
+            )
+        profile = [(0.0, -half), *((r, -z) for r, z in reversed(arc)), *arc, (0.0, half)]
+        return cls(profile, segments=4 * max(40, quarter_steps(radius)))
+
+    @classmethod
     def from_shell_profiles(
         cls,
         outer_profile: Iterable[Sequence[float]],

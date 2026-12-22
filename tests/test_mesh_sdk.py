@@ -191,6 +191,32 @@ def test_profile_and_spline_helpers_are_deterministic() -> None:
     assert arc[-1] == pytest.approx((0.0, 1.0, 0.0), abs=1e-8)
 
 
+def test_rounded_cylinder_keeps_the_envelope_and_resolves_both_rims() -> None:
+    radius, height, rim = 0.042, 0.006, 0.002
+    cap = LatheGeometry.rounded_cylinder(radius, height, rim).to_trimesh()
+    assert cap.is_volume and cap.is_convex
+    np.testing.assert_allclose(cap.bounds, [[-radius, -radius, -0.003], [radius, radius, 0.003]])
+    points = np.vstack((cap.vertices, cap.triangles_center, cap.vertices[cap.edges_unique].mean(1)))
+    radial = np.linalg.norm(points[:, :2], axis=1) - (radius - rim)
+    axial = np.abs(points[:, 2]) - (height / 2 - rim)
+    # Distance from the inner cylinder equals the rim radius on the exact surface.
+    distances = np.hypot(np.maximum(radial, 0), np.maximum(axial, 0))
+    np.testing.assert_allclose(distances, rim, atol=0.00002, rtol=0)
+    finer = LatheGeometry.rounded_cylinder(radius, height, rim, tolerance=0.000002)
+    assert len(finer.faces) > len(cap.faces)
+
+
+@pytest.mark.parametrize(
+    ("radius", "height", "rim", "tolerance"),
+    [(1, 3, 1, 0.1), (1, 1, 0.5, 0.1), (1, 1, 0, 0.1), (1, 1, 0.1, 0), (1, math.inf, 0.1, 0.1)],
+)
+def test_rounded_cylinder_needs_room_for_both_fillets(
+    radius: float, height: float, rim: float, tolerance: float
+) -> None:
+    with pytest.raises(ValueError):
+        LatheGeometry.rounded_cylinder(radius, height, rim, tolerance=tolerance)
+
+
 def test_lathe_shell_rejects_round_cap_between_axis_points() -> None:
     outer = [(0.0, -0.12), (0.08, -0.08), (0.09, 0.1)]
     inner = [(0.0, -0.09), (0.06, -0.06), (0.07, 0.08)]

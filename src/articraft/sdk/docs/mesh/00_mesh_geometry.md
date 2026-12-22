@@ -416,6 +416,20 @@ must enclose a nonzero area in the radius and Z plane. The helper closes the
 profile before revolving it. With `closed=False`, the profile needs at least
 two distinct points and produces an open surface.
 
+For a solid cylinder with both rims rounded, revolve the profile directly.
+This avoids a CAD fillet on each edge. The radius and height describe the
+finished cylinder centred on Z. The rim radius must be positive and smaller
+than both the outer radius and half the height.
+
+```python
+cap = LatheGeometry.rounded_cylinder(radius=0.014, height=0.01, rim_radius=0.002)
+```
+
+The optional `tolerance` in metres defaults to 0.00002. The profile and
+the revolution each use half the chord error budget. A minimum of 12
+segments on each quarter-round and 160 around the cylinder keeps small
+parts smooth.
+
 Use `from_shell_profiles(...)` for a thin revolved shell.
 
 ```python
