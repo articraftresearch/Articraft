@@ -822,3 +822,28 @@ def test_open_mesh_buried_in_a_solid_reads_as_collision() -> None:
 
     assert context.expect_collision("outer", "inner")
     assert not context.expect_no_collision("outer", "inner")
+
+
+def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> None:
+    model = RigidBodyAssembly("islands")
+    base = model.rigid_body("base")
+    for i, x in enumerate((0, 1, -20, -21, 21, 22)):
+        add_box(base, f"b{i}", x=x)
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    with (
+        patch.object(_collision, "_mesh_to_bvh", wraps=_collision._mesh_to_bvh) as build,
+        patch.object(_collision, "_object_distance", wraps=_collision._object_distance) as distance,
+    ):
+        kernel.part_world_bounds("base", {})
+        assert not build.called
+        groups = kernel.disconnected_geometry_islands(contact_tol=0.001)
+        assert distance.call_count < 15
+        assert build.call_count == 6
+        assert kernel.disconnected_geometry_islands(contact_tol=19.0) == []
+        assert build.call_count == 6
+    assert groups[0].disconnected == (
+        "b2 nearest=b3 distance=0",
+        "b3 nearest=b2 distance=0",
+        "b4 nearest=b5 distance=0",
+        "b5 nearest=b4 distance=0",
+    )

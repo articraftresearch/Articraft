@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import product
 from typing import TypeAlias
 
@@ -59,14 +60,32 @@ class GeometryConnectivityFinding:
 @dataclass(frozen=True)
 class _LocalMesh:
     mesh: trimesh.Trimesh
-    fcl_model: object
+
+    @cached_property
+    def fcl_model(self) -> object:
+        return _mesh_to_bvh(self.mesh)
+
+    def component(self, mesh: trimesh.Trimesh) -> _LocalMesh:
+        # Splitting can repair holes even if there is only one component.
+        if np.array_equal(mesh.faces, self.mesh.faces) and np.array_equal(
+            mesh.vertices, self.mesh.vertices
+        ):
+            return self
+        return _LocalMesh(mesh)
 
 
 @dataclass(frozen=True)
 class _GeometryComponent:
     name: str
-    obj: object
-    mesh: trimesh.Trimesh
+    local: _LocalMesh
+
+    @cached_property
+    def obj(self) -> object:
+        return fcl.CollisionObject(self.local.fcl_model, fcl.Transform())
+
+    @cached_property
+    def bounds(self) -> Bounds:
+        return _points_bounds(self.local.mesh.vertices)
 
 
 class MeshCollisionKernel:
@@ -302,7 +321,9 @@ class MeshCollisionKernel:
         return _CollisionEntry(
             part_name=part_name,
             shape_name=shape_name,
-            transformed=fcl.CollisionObject(local_mesh.fcl_model, _fcl_transform(transform)),
+            transformed=lambda: fcl.CollisionObject(
+                local_mesh.fcl_model, _fcl_transform(transform)
+            ),
             bounds=_points_bounds(world_mesh.vertices),
             world_mesh=world_mesh,
         )
@@ -313,7 +334,7 @@ class MeshCollisionKernel:
         if cached is not None:
             return cached
         mesh = geometry_to_trimesh(geometry, self.mesh_tolerance)
-        cached = _LocalMesh(mesh=mesh, fcl_model=_mesh_to_bvh(mesh))
+        cached = _LocalMesh(mesh)
         self._mesh_cache[cache_key] = cached
         return cached
 
@@ -321,15 +342,14 @@ class MeshCollisionKernel:
         part = self.resolved.get_rigid_body(part_name)
         components: list[_GeometryComponent] = []
         for shape in part._iter_shapes():
-            mesh = self._local_mesh(shape.geometry).mesh
-            split = _split_mesh(mesh)
+            local = self._local_mesh(shape.geometry)
+            split = _split_mesh(local.mesh)
             for index, component in enumerate(split, start=1):
                 suffix = "" if len(split) == 1 else f"#{index:03d}"
                 components.append(
                     _GeometryComponent(
                         name=f"{shape.name}{suffix}",
-                        obj=fcl.CollisionObject(_mesh_to_bvh(component), fcl.Transform()),
-                        mesh=component,
+                        local=local.component(component),
                     )
                 )
         return tuple(components)
@@ -345,9 +365,18 @@ def _component_connectivity(
     for index, component in enumerate(components):
         for other_index in range(index + 1, len(components)):
             other = components[other_index]
+            # A pair matters if it can touch or improve either nearest-neighbor diagnostic.
+            if index in nearest and other_index in nearest:
+                limit = max(contact_tol, nearest[index][1], nearest[other_index][1])
+                if _farther(component.bounds, other.bounds, limit):
+                    continue
             collided, distance = _object_distance(component.obj, other.obj)
-            if not collided and _meshes_have_overlapping_bounds(component.mesh, other.mesh):
-                solid_intersection = _mesh_intersection_volume(component.mesh, other.mesh)
+            if not collided and _meshes_have_overlapping_bounds(
+                component.local.mesh, other.local.mesh
+            ):
+                solid_intersection = _mesh_intersection_volume(
+                    component.local.mesh, other.local.mesh
+                )
                 if solid_intersection is not None and solid_intersection > 0.0:
                     collided, distance = True, 0.0
             if collided or distance <= contact_tol:

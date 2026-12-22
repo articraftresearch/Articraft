@@ -5,7 +5,7 @@ the other. It reads only placed triangles, so it loads no geometry kernel."""
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TypeAlias
@@ -56,13 +56,13 @@ class _CollisionEntry:
     shape_name: str
     bounds: Bounds
     world_mesh: trimesh.Trimesh
-    transformed: object | None = None
+    transformed: Callable[[], object] | None = None
 
     @cached_property
     def obj(self) -> object:
-        # Assemblies bring a transformed tree. World meshes need one only after the bounds test.
+        # Assemblies share a local tree across poses.
         if self.transformed is not None:
-            return self.transformed
+            return self.transformed()
         return fcl.CollisionObject(_mesh_to_bvh(self.world_mesh), fcl.Transform())
 
 
