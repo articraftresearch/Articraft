@@ -5,7 +5,6 @@ import statistics
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -13,6 +12,7 @@ import igl
 import numpy as np
 import trimesh
 
+from articraft.sdk import bodies
 from articraft.sdk._collision import (
     Bounds,
     CollisionQuery,
@@ -23,9 +23,13 @@ from articraft.sdk._collision import (
     _collision_rank,
     _pair_key,
 )
-from articraft.sdk._mesh.core import geometry_to_trimesh
+from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk._mesh.health import MeshHealthIssue, analyze_mesh_health
-from articraft.sdk._overlap import DEFAULT_OVERLAP_TOLERANCE, DEFAULT_OVERLAP_VOLUME_TOLERANCE
+from articraft.sdk._overlap import (
+    DEFAULT_OVERLAP_TOLERANCE,
+    DEFAULT_OVERLAP_VOLUME_TOLERANCE,
+    _points_bounds,
+)
 from articraft.sdk._values import _as_vec3 as _vec3
 from articraft.sdk._values import _finite, _non_negative
 from articraft.sdk.assembly import (
@@ -38,34 +42,14 @@ from articraft.sdk.assembly import (
     RigidBodyAssembly,
     _frame_matrix,
 )
-from articraft.sdk.bodies import Geometry, RigidBody, RigidBodyRef
-from articraft.sdk.errors import LoopClosureError, ValidationError
+from articraft.sdk.bodies import RigidBody, RigidBodyRef
+from articraft.sdk.errors import FailureKind, LoopClosureError, ValidationError
 from articraft.sdk.frames import BodyFrame
-from articraft.sdk.mass import resolve_mass
+from articraft.sdk.mass import ResolvedMass, resolve_mass
 from articraft.sdk.materials import LIBRARY
 
 DEFAULT_MESH_TOLERANCE = 0.001
 DEFAULT_CONTACT_TOLERANCE = 1e-6
-
-
-class FailureKind(StrEnum):
-    """Machine-readable category of a recorded test failure.
-
-    The producer (the check method) assigns the kind when recording; consumers
-    such as the compile-signal pipeline map it directly to guidance instead of
-    re-classifying failure prose. Authored checks via ``check()``/``fail()``
-    always record ``AUTHORED``.
-    """
-
-    MODEL_VALIDITY = "model_validity"
-    MESH_HEALTH = "mesh_health"
-    ISOLATED_PART = "isolated_part"
-    DISCONNECTED_GEOMETRY = "disconnected_geometry"
-    OVERLAP = "overlap"
-    CONTACT = "contact"
-    ARTICULATION_SEPARATION = "articulation_separation"
-    MISSING_MASS = "missing_mass"
-    AUTHORED = "authored"
 
 
 @dataclass(frozen=True)
@@ -177,6 +161,9 @@ class TestContext:
     _state: PhysicsState | None = field(default=None, init=False, repr=False)
     _metrics: list[TestMetric] = field(default_factory=list)
     _artifacts: list[TestArtifact] = field(default_factory=list)
+    _cad: dict[tuple[str, str], trimesh.Trimesh] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _kernel_cache: MeshCollisionKernel | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -697,24 +684,24 @@ class TestContext:
     ) -> bool:
         if minimum is None and maximum is None:
             raise ValidationError("expect_bounds requires minimum, maximum, or both")
-        metrics = self.measure_geometry(part, shape=shape)
+        bounds = _points_bounds(self._selected_world_vertices(part, shape))
         expected_min = None if minimum is None else _vec3(minimum, "minimum")
         expected_max = None if maximum is None else _vec3(maximum, "maximum")
         tolerance = _non_negative(tolerance, "tolerance")
         ok = True
         if expected_min is not None:
             ok = ok and all(
-                abs(metrics.bounds[0][axis] - expected_min[axis]) <= tolerance for axis in range(3)
+                abs(bounds[0][axis] - expected_min[axis]) <= tolerance for axis in range(3)
             )
         if expected_max is not None:
             ok = ok and all(
-                abs(metrics.bounds[1][axis] - expected_max[axis]) <= tolerance for axis in range(3)
+                abs(bounds[1][axis] - expected_max[axis]) <= tolerance for axis in range(3)
             )
         selector = _geometry_selector(part, shape)
         return self._record(
             name or f"expect_bounds({selector})",
             ok,
-            f"bounds={metrics.bounds!r} expected_min={expected_min!r} "
+            f"bounds={bounds!r} expected_min={expected_min!r} "
             f"expected_max={expected_max!r} tolerance={tolerance:.6g}",
         )
 
@@ -846,7 +833,7 @@ class TestContext:
             surface,
             np.ascontiguousarray(combined.faces, dtype=np.int64),
         )
-        deviation = float(math.sqrt(max(float(np.max(squared, initial=0.0)), 0.0)))
+        deviation = float(math.sqrt(max(float(np.max(np.asarray(squared), initial=0.0)), 0.0)))
         selector = _geometry_selector(part, shape)
         return self.expect_metric(
             name or f"symmetry_deviation({selector})",
@@ -1228,6 +1215,22 @@ class TestContext:
             )
         return self._record("check_model_valid", True)
 
+    def _baseline_cad(self) -> dict[tuple[str, str], trimesh.Trimesh]:
+        """Keep the native CAD meshes measured after authored tests for this compile only."""
+        for part, name, geometry in self._selected_geometries(None, None):
+            if isinstance(geometry, MeshGeometry):
+                continue
+            from build123d.topology import Shape
+
+            if (
+                isinstance(geometry, Shape)
+                and getattr(geometry.tessellate, "__func__", None) is Shape.tessellate
+                and getattr(geometry.mesh, "__func__", None) is Shape.mesh
+                and getattr(geometry.faces, "__func__", None) is Shape.faces
+            ):
+                self._cad[part, name] = self._kernel()._local_mesh(geometry).mesh
+        return self._cad
+
     def fail_if_mesh_unhealthy(
         self,
         part: RigidBodyRef | None = None,
@@ -1239,7 +1242,9 @@ class TestContext:
         findings: list[str] = []
         allowed_findings: list[str] = []
         for part_name, shape_name, geometry in self._selected_geometries(part, shape):
-            report = analyze_mesh_health(geometry, tolerance=self.mesh_tolerance)
+            # MeshGeometry must be checked raw, before vertex cleanup.
+            check = self._cad.get((part_name, shape_name), geometry)
+            report = analyze_mesh_health(check, tolerance=self.mesh_tolerance)
             for finding in report.findings:
                 line = (
                     f"part={part_name!r} shape={shape_name!r} "
@@ -1266,20 +1271,21 @@ class TestContext:
         )
 
     def fail_if_parts_have_no_mass(self) -> bool:
-        """Every part must be weighable when physics is enabled.
+        """Require every shape to have a material or its body to have an explicit mass or density."""
+        return self._check_masses({})
 
-        A part is weighable when its shapes say what they are made of, or when the
-        part carries an explicit mass or density. Anything else would export a
-        silently invented weight.
-        """
-
+    def _check_masses(self, checked: dict[str, ResolvedMass]) -> bool:
         unresolved: list[str] = []
         for part in self.model.rigid_bodies:
             try:
-                resolve_mass(
+                checked[part.name] = resolve_mass(
                     part.mass_properties,
                     [
-                        (geometry_to_trimesh(shape.geometry, self.mesh_tolerance), shape.material)
+                        (
+                            self._cad.get((part.name, shape.name))
+                            or geometry_to_trimesh(shape.geometry, self.mesh_tolerance),
+                            shape.material,
+                        )
                         for shape in part._iter_shapes()
                     ],
                     part_name=part.name,
@@ -1475,12 +1481,7 @@ class TestContext:
         maximum = _non_negative(max_dimension, "max_dimension")
         ratio = _non_negative(outlier_ratio, "outlier_ratio")
         check_name = name or "warn_if_absurd_dimensions()"
-        spans: list[tuple[str, str, float]] = []
-        for part in self.model.rigid_bodies:
-            for shape in part._iter_shapes():
-                bounds = self.shape_world_bounds(part, shape.name)
-                span = max(bounds[1][axis] - bounds[0][axis] for axis in range(3))
-                spans.append((part.name, shape.name, span))
+        spans = self._kernel().shape_spans(self._placement())
         positive = [span for _part, _shape, span in spans if span > 0.0]
         median = statistics.median(positive) if positive else 0.0
         warnings: list[str] = []
@@ -1638,7 +1639,7 @@ class TestContext:
         self,
         part: RigidBodyRef | None,
         shape: str | None,
-    ) -> list[tuple[str, str, Geometry]]:
+    ) -> list[tuple[str, str, bodies.Geometry]]:
         if part is None:
             if shape is not None:
                 raise ValidationError("shape requires a part selector")

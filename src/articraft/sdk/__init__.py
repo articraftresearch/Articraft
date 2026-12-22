@@ -72,7 +72,7 @@ if TYPE_CHECKING:
         RigidBodyAssembly,
     )
     from articraft.sdk.bodies import RigidBody
-    from articraft.sdk.errors import LoopClosureError, SDKError, ValidationError
+    from articraft.sdk.errors import FailureKind, LoopClosureError, SDKError, ValidationError
     from articraft.sdk.frames import WORLD, BodyFrame, JointFrame
     from articraft.sdk.mass import MassProperties
     from articraft.sdk.materials import Material
@@ -81,7 +81,6 @@ if TYPE_CHECKING:
         AllowedMeshIssues,
         AllowedOverlap,
         DistanceFinding,
-        FailureKind,
         GeometryMetrics,
         PoseSample,
         TestArtifact,
@@ -151,6 +150,7 @@ _HOMES = {
     ),
     "articraft.sdk.bodies": ("RigidBody",),
     "articraft.sdk.errors": (
+        "FailureKind",
         "LoopClosureError",
         "SDKError",
         "ValidationError",
@@ -171,7 +171,6 @@ _HOMES = {
         "AllowedMeshIssues",
         "AllowedOverlap",
         "DistanceFinding",
-        "FailureKind",
         "GeometryMetrics",
         "PoseSample",
         "TestArtifact",

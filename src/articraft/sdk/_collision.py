@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import product
 from typing import TypeAlias
 
 import fcl
@@ -11,6 +13,7 @@ import trimesh
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
+from articraft.sdk import bodies
 from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk._overlap import (
     Bounds,
@@ -26,7 +29,6 @@ from articraft.sdk._overlap import (
     _points_bounds,
 )
 from articraft.sdk.assembly import PhysicsState, RigidBodyAssembly
-from articraft.sdk.bodies import Geometry
 from articraft.sdk.errors import ValidationError
 
 Mat4: TypeAlias = np.ndarray
@@ -58,14 +60,32 @@ class GeometryConnectivityFinding:
 @dataclass(frozen=True)
 class _LocalMesh:
     mesh: trimesh.Trimesh
-    fcl_model: object
+
+    @cached_property
+    def fcl_model(self) -> object:
+        return _mesh_to_bvh(self.mesh)
+
+    def component(self, mesh: trimesh.Trimesh) -> _LocalMesh:
+        # Splitting can repair holes even if there is only one component.
+        if np.array_equal(mesh.faces, self.mesh.faces) and np.array_equal(
+            mesh.vertices, self.mesh.vertices
+        ):
+            return self
+        return _LocalMesh(mesh)
 
 
 @dataclass(frozen=True)
 class _GeometryComponent:
     name: str
-    obj: object
-    mesh: trimesh.Trimesh
+    local: _LocalMesh
+
+    @cached_property
+    def obj(self) -> object:
+        return fcl.CollisionObject(self.local.fcl_model, fcl.Transform())
+
+    @cached_property
+    def bounds(self) -> Bounds:
+        return _points_bounds(self.local.mesh.vertices)
 
 
 class MeshCollisionKernel:
@@ -101,6 +121,15 @@ class MeshCollisionKernel:
     ) -> Bounds:
         transforms = self.world_transforms(pose)
         return self._selector_entries(part_name, shape_name, transforms)[0].bounds
+
+    def shape_spans(self, pose: Pose) -> list[tuple[str, str, float]]:
+        """Longest world-axis span of each shape, solving the pose once."""
+        spans: list[tuple[str, str, float]] = []
+        for entry in self._all_entries(pose):
+            low, high = entry.bounds
+            span = max(high[i] - low[i] for i in range(3))
+            spans.append((entry.part_name, entry.shape_name, span))
+        return spans
 
     def world_transforms(self, pose: Pose) -> dict[str, Mat4]:
         """Where every body sits, for a pose keyed by joint or by DOF."""
@@ -162,13 +191,10 @@ class MeshCollisionKernel:
         max_contacts: int = 16,
     ) -> DistanceFinding:
         pairs = self._entry_pairs(part_a, part_b, shape_a, shape_b, pose)
-        distances = [
-            _distance_entries(entry_a, entry_b, max_contacts=max_contacts)
-            for entry_a, entry_b in pairs
-        ]
-        if not distances:
+        nearest = _nearest(pairs, max_contacts)
+        if nearest is None:
             raise ValidationError("geometry selectors must identify two different shapes")
-        return min(distances, key=lambda item: item.distance)
+        return nearest
 
     def pair_distances(
         self,
@@ -184,14 +210,10 @@ class MeshCollisionKernel:
         results: list[DistanceFinding] = []
         for index, part_a in enumerate(parts):
             for part_b in parts[index + 1 :]:
-                distances = [
-                    _distance_entries(entry_a, entry_b, max_contacts=max_contacts)
-                    for entry_a in by_part[part_a]
-                    for entry_b in by_part[part_b]
-                ]
-                if not distances:
+                nearest = _nearest(product(by_part[part_a], by_part[part_b]), max_contacts)
+                if nearest is None:
                     raise ValidationError("parts must contain geometry")
-                results.append(min(distances, key=lambda item: item.distance))
+                results.append(nearest)
         return results
 
     def meaningful_overlaps(
@@ -202,7 +224,7 @@ class MeshCollisionKernel:
         overlap_volume_tol: float,
         max_contacts: int = 16,
     ) -> list[CollisionQuery]:
-        entries = self._all_entries(pose)
+        entries = list(self._all_entries(pose))
         return _meaningful_overlaps(
             entries,
             overlap_tol=overlap_tol,
@@ -248,13 +270,11 @@ class MeshCollisionKernel:
             )
         return findings
 
-    def _all_entries(self, pose: Pose) -> list[_CollisionEntry]:
+    def _all_entries(self, pose: Pose) -> Iterable[_CollisionEntry]:
         transforms = self.world_transforms(pose)
-        return [
-            self._entry(part.name, shape.name, shape.geometry, transforms[part.name])
-            for part in self.resolved.rigid_bodies
-            for shape in part._iter_shapes()
-        ]
+        for part in self.resolved.rigid_bodies:
+            for shape in part._iter_shapes():
+                yield self._entry(part.name, shape.name, shape.geometry, transforms[part.name])
 
     def _selector_entries(
         self,
@@ -299,7 +319,7 @@ class MeshCollisionKernel:
         self,
         part_name: str,
         shape_name: str,
-        geometry: Geometry,
+        geometry: bodies.Geometry,
         transform: Mat4,
     ) -> _CollisionEntry:
         local_mesh = self._local_mesh(geometry)
@@ -308,18 +328,20 @@ class MeshCollisionKernel:
         return _CollisionEntry(
             part_name=part_name,
             shape_name=shape_name,
-            obj=fcl.CollisionObject(local_mesh.fcl_model, _fcl_transform(transform)),
+            transformed=lambda: fcl.CollisionObject(
+                local_mesh.fcl_model, _fcl_transform(transform)
+            ),
             bounds=_points_bounds(world_mesh.vertices),
             world_mesh=world_mesh,
         )
 
-    def _local_mesh(self, geometry: Geometry) -> _LocalMesh:
+    def _local_mesh(self, geometry: bodies.Geometry) -> _LocalMesh:
         cache_key = _geometry_cache_key(geometry, self.mesh_tolerance)
         cached = self._mesh_cache.get(cache_key)
         if cached is not None:
             return cached
         mesh = geometry_to_trimesh(geometry, self.mesh_tolerance)
-        cached = _LocalMesh(mesh=mesh, fcl_model=_mesh_to_bvh(mesh))
+        cached = _LocalMesh(mesh)
         self._mesh_cache[cache_key] = cached
         return cached
 
@@ -327,15 +349,14 @@ class MeshCollisionKernel:
         part = self.resolved.get_rigid_body(part_name)
         components: list[_GeometryComponent] = []
         for shape in part._iter_shapes():
-            mesh = self._local_mesh(shape.geometry).mesh
-            split = _split_mesh(mesh)
+            local = self._local_mesh(shape.geometry)
+            split = _split_mesh(local.mesh)
             for index, component in enumerate(split, start=1):
                 suffix = "" if len(split) == 1 else f"#{index:03d}"
                 components.append(
                     _GeometryComponent(
                         name=f"{shape.name}{suffix}",
-                        obj=fcl.CollisionObject(_mesh_to_bvh(component), fcl.Transform()),
-                        mesh=component,
+                        local=local.component(component),
                     )
                 )
         return tuple(components)
@@ -351,9 +372,18 @@ def _component_connectivity(
     for index, component in enumerate(components):
         for other_index in range(index + 1, len(components)):
             other = components[other_index]
+            # A pair matters if it can touch or improve either nearest-neighbor diagnostic.
+            if index in nearest and other_index in nearest:
+                limit = max(contact_tol, nearest[index][1], nearest[other_index][1])
+                if _farther(component.bounds, other.bounds, limit):
+                    continue
             collided, distance = _object_distance(component.obj, other.obj)
-            if not collided and _meshes_have_overlapping_bounds(component.mesh, other.mesh):
-                solid_intersection = _mesh_intersection_volume(component.mesh, other.mesh)
+            if not collided and _meshes_have_overlapping_bounds(
+                component.local.mesh, other.local.mesh
+            ):
+                solid_intersection = _mesh_intersection_volume(
+                    component.local.mesh, other.local.mesh
+                )
                 if solid_intersection is not None and solid_intersection > 0.0:
                     collided, distance = True, 0.0
             if collided or distance <= contact_tol:
@@ -380,6 +410,29 @@ def _remember_nearest(
     current = nearest.get(index)
     if current is None or distance < current[1]:
         nearest[index] = (other_index, distance)
+
+
+def _nearest(
+    pairs: Iterable[tuple[_CollisionEntry, _CollisionEntry]], max_contacts: int
+) -> DistanceFinding | None:
+    """Keep the first minimum. An axis gap bounds the separation from below."""
+    best = None
+    for a, b in pairs:
+        if best is not None and _farther(a.bounds, b.bounds, best.distance):
+            continue
+        finding = _distance_entries(a, b, max_contacts=max_contacts)
+        if best is None or finding.distance < best.distance:
+            best = finding
+    return best
+
+
+def _farther(a: Bounds, b: Bounds, distance: float) -> bool:
+    # Leave room for transform roundoff between the world mesh and FCL.
+    for low_a, high_a, low_b, high_b in zip(*a, *b, strict=True):
+        margin = 1e-6 * max(1.0, abs(low_a), abs(high_a), abs(low_b), abs(high_b))
+        if max(low_a - high_b, low_b - high_a) > distance + margin:
+            return True
+    return False
 
 
 def _distance_entries(
@@ -436,7 +489,7 @@ def _meshes_have_overlapping_bounds(a: trimesh.Trimesh, b: trimesh.Trimesh) -> b
     return bool(np.all(overlap > 0.0))
 
 
-def _geometry_cache_key(geometry: Geometry, tolerance: float) -> tuple[object, ...]:
+def _geometry_cache_key(geometry: bodies.Geometry, tolerance: float) -> tuple[object, ...]:
     if isinstance(geometry, MeshGeometry):
         return ("mesh", *geometry._cache_token, tolerance)
     return ("build123d", id(geometry), hash(geometry), tolerance)
@@ -444,6 +497,11 @@ def _geometry_cache_key(geometry: Geometry, tolerance: float) -> tuple[object, .
 
 def _split_mesh(mesh: trimesh.Trimesh) -> list[trimesh.Trimesh]:
     try:
+        # Splitting a closed shell can reorder its faces and force a second collision tree.
+        if mesh.is_watertight and mesh.is_winding_consistent and mesh.referenced_vertices.all():
+            labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, len(mesh.faces))
+            if not labels.any():
+                return [mesh]
         split = list(mesh.split(only_watertight=False))
     except Exception:
         split = []

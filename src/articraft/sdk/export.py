@@ -26,9 +26,10 @@ from pxr import (  # pyright: ignore[reportAttributeAccessIssue]
     UsdShade,  # pyright: ignore[reportAttributeAccessIssue]
     UsdUtils,
     UsdValidation,
+    Vt,
 )
 
-from articraft.sdk import ambientcg
+from articraft.sdk import ambientcg, bodies
 from articraft.sdk._bake import bake_texture
 from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk.assembly import (
@@ -39,7 +40,7 @@ from articraft.sdk.assembly import (
     ResolvedRigidBodyAssembly,
     RigidBodyAssembly,
 )
-from articraft.sdk.bodies import Geometry, RigidBody
+from articraft.sdk.bodies import RigidBody
 from articraft.sdk.mass import ResolvedMass, resolve_mass
 from articraft.sdk.materials import Material, is_library_material
 from articraft.sdk.physics import BodyState, PhysicsScene
@@ -85,6 +86,29 @@ class AssemblyExportResult:
 
 
 @dataclass
+class _SourceGeometry:
+    """One export, including any CAD and masses checked by the compiler."""
+
+    tolerance: float = DEFAULT_MESH_TOLERANCE
+    cad: dict[tuple[str, str], trimesh.Trimesh] = field(default_factory=dict)
+    masses: dict[str, ResolvedMass] = field(default_factory=dict)
+    triangles: dict[tuple[str, str], int] = field(default_factory=dict)
+    bounds: list[np.ndarray] = field(default_factory=list)
+
+    def meshes(self, part: RigidBody, transform: np.ndarray) -> dict[str, trimesh.Trimesh]:
+        meshes = {}
+        for shape in part._iter_shapes():
+            mesh = self.cad.get((part.name, shape.name))
+            if mesh is None:
+                mesh = geometry_to_trimesh(shape.geometry, self.tolerance)
+            meshes[shape.name] = mesh
+            self.triangles[part.name, shape.name] = len(mesh.faces)
+            points = trimesh.transformations.transform_points(mesh.vertices, transform)
+            self.bounds.append(np.asarray(_point_bounds(points)))
+        return meshes
+
+
+@dataclass
 class _TextureResolver:
     resolved: dict[Material, ambientcg.TextureSet | None] = field(default_factory=dict)
     errors: dict[Material, str] = field(default_factory=dict)
@@ -110,6 +134,18 @@ def export_assembly(
 ) -> AssemblyExportResult:
     """Publish a rigid-body graph as a validated USDZ package and manifest v2."""
 
+    return _export_assembly(
+        assembly, output_dir, _SourceGeometry(mesh_tolerance), textured=textured
+    )
+
+
+def _export_assembly(
+    assembly: RigidBodyAssembly,
+    output_dir: Path | str,
+    source: _SourceGeometry,
+    *,
+    textured: bool = False,
+) -> AssemblyExportResult:
     if not isinstance(assembly, RigidBodyAssembly):
         raise TypeError("export_assembly requires a RigidBodyAssembly")
     resolved = assembly.resolve()
@@ -122,10 +158,10 @@ def export_assembly(
         texture_report, masses = _write_assembly_usdz(
             resolved,
             usdz,
-            mesh_tolerance,
+            source,
             textured=textured,
         )
-        audit = _audit_assembly_usdz(resolved, usdz, mesh_tolerance)
+        audit = _audit_assembly_usdz(resolved, usdz, source)
         payload = _assembly_to_payload(resolved, masses) | {
             "files": {"usdz": usdz.relative_to(root).as_posix()}
         }
@@ -181,11 +217,11 @@ def _write_body_state(rigid_body, state: BodyState) -> None:
 def _write_assembly_usdz(
     resolved: ResolvedRigidBodyAssembly,
     path: Path,
-    mesh_tolerance: float,
+    source: _SourceGeometry,
     *,
     textured: bool = False,
 ) -> tuple[TextureExportReport, dict[str, dict[str, object]]]:
-    if mesh_tolerance <= 0.0 or not math.isfinite(mesh_tolerance):
+    if source.tolerance <= 0.0 or not math.isfinite(source.tolerance):
         raise ValueError("mesh_tolerance must be a positive finite number")
 
     with tempfile.TemporaryDirectory(prefix="mini-articraft-usd-") as temp_dir:
@@ -216,7 +252,7 @@ def _write_assembly_usdz(
             f"{assembly_path}/rigid_bodies",
             resolved.rigid_bodies,
             transforms,
-            mesh_tolerance,
+            source,
             textured=textured,
             asset_dir=Path(temp_dir),
         )
@@ -248,7 +284,7 @@ def _write_body_geometry(
     scope_path: str,
     bodies,
     transforms: dict[str, np.ndarray],
-    mesh_tolerance: float,
+    source: _SourceGeometry,
     *,
     textured: bool = False,
     asset_dir: Path | None = None,
@@ -280,7 +316,8 @@ def _write_body_geometry(
         part_prim = UsdGeom.Xform.Define(stage, part_path).GetPrim()
         _attrs(part_prim, {"name": part.name})
         _write_body_state(UsdPhysics.RigidBodyAPI.Apply(part_prim), part.body_state)
-        resolved_mass = _resolve_part_mass(part, mesh_tolerance)
+        meshes = source.meshes(part, transforms[part.name])
+        resolved_mass = source.masses.get(part.name) or _resolve_part_mass(part, meshes)
         if resolved_mass is not None:
             _write_mass(part_prim, resolved_mass)
             masses[part.name] = _mass_entry(part, resolved_mass)
@@ -296,6 +333,7 @@ def _write_body_geometry(
         if textured or any(shape.textures for shape in shape_entries):
             UsdGeom.Scope.Define(stage, materials_path)
         for shape in shape_entries:
+            trimesh_obj = meshes[shape.name]
             safe_shape = safe_shape_names[shape.name]
             mesh_path = f"{shapes_path}/{safe_shape}"
             material_path = f"{materials_path}/{safe_shape}"
@@ -315,7 +353,7 @@ def _write_body_geometry(
                     selection,
                     display,
                     asset_dir,
-                    mesh_tolerance,
+                    trimesh_obj,
                 )
                 _write_physics_material(
                     stage,
@@ -327,21 +365,18 @@ def _write_body_geometry(
                 textured_shapes += 1
                 continue
 
-            trimesh_obj = geometry_to_trimesh(shape.geometry, mesh_tolerance)
-            points, faces = _mesh_arrays(trimesh_obj)
             normals, normal_interpolation = _normal_data(
                 trimesh_obj,
                 _normal_crease_angle(shape.geometry),
             )
-            mesh = UsdGeom.Mesh.Define(stage, mesh_path)
-            mesh.CreatePointsAttr(points)
-            mesh.CreateFaceVertexCountsAttr([3] * len(faces))
-            mesh.CreateFaceVertexIndicesAttr([index for face in faces for index in face])
-            mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-            mesh.CreateExtentAttr(UsdGeom.Mesh.ComputeExtent(points))
-            mesh.CreateNormalsAttr([Gf.Vec3f(*normal) for normal in normals.tolist()])
-            mesh.SetNormalsInterpolation(normal_interpolation)
-            mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
+            mesh = _write_mesh(
+                stage,
+                mesh_path,
+                trimesh_obj.vertices,
+                trimesh_obj.faces,
+                normals,
+                normal_interpolation,
+            )
             _attrs(mesh.GetPrim(), {"name": shape.name, **_substance_attrs(shape)})
             _write_collision(mesh, trimesh_obj)
             _write_physics_material(
@@ -360,7 +395,7 @@ def _write_body_geometry(
                     primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
                         "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
                     )
-                    primvar.Set([Gf.Vec2f(*uv) for uv in baked.uv.reshape(-1, 2).tolist()])  # pyright: ignore[reportAttributeAccessIssue]
+                    primvar.Set(Vt.Vec2fArray.FromNumpy(baked.uv.reshape(-1, 2)))  # pyright: ignore[reportAttributeAccessIssue]
                     # The atlas already includes the base color beneath transparent pixels.
                     display = display.but(color=(1, 1, 1, display.opacity))
                     maps = ambientcg.TextureSet(path.stem, str(baked.pixels.shape[0]), path)
@@ -393,34 +428,18 @@ def _write_textured_shape(
     texture_set,
     material: Material,
     asset_dir: Path,
-    mesh_tolerance: float,
+    trimesh_obj: trimesh.Trimesh,
 ) -> None:
-    trimesh_obj = geometry_to_trimesh(shape.geometry, mesh_tolerance)
     points, faces, uvs, normals = _unwrap_mesh(
         trimesh_obj,
         _normal_crease_angle(shape.geometry),
     )
-    gf_points = [Gf.Vec3f(*point) for point in points.tolist()]
-
-    mesh = UsdGeom.Mesh.Define(stage, mesh_path)
-    mesh.CreatePointsAttr(gf_points)
-    mesh.CreateFaceVertexCountsAttr([3] * len(faces))
-    mesh.CreateFaceVertexIndicesAttr(faces.reshape(-1).tolist())
-    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-    mesh.CreateExtentAttr(UsdGeom.Mesh.ComputeExtent(gf_points))
-    mesh.CreateNormalsAttr([Gf.Vec3f(*normal) for normal in normals.tolist()])
-    mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    mesh = _write_mesh(stage, mesh_path, points, faces, normals, UsdGeom.Tokens.vertex)
     _write_collision(mesh, trimesh_obj)
-    mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
     primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
         "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex
     )
-    primvar.Set(  # pyright: ignore[reportAttributeAccessIssue]
-        [
-            Gf.Vec2f(*uv)  # pyright: ignore[reportAttributeAccessIssue]
-            for uv in uvs.tolist()
-        ]
-    )
+    primvar.Set(Vt.Vec2fArray.FromNumpy(uvs))  # pyright: ignore[reportAttributeAccessIssue]
 
     tint = material.base_color[:3]
     mesh.CreateDisplayColorAttr([Gf.Vec3f(*tint)])
@@ -614,17 +633,14 @@ def _material_attrs(material: Material) -> dict[str, object]:
     return values
 
 
-def _resolve_part_mass(part, mesh_tolerance: float) -> ResolvedMass | None:
+def _resolve_part_mass(part: RigidBody, meshes: dict[str, trimesh.Trimesh]) -> ResolvedMass | None:
     """Measure the part's mass once, for both the USD prim and the manifest."""
 
     shapes_have_material = all(shape.material is not None for shape in part._iter_shapes())
     if part.mass_properties is None and not shapes_have_material:
         # Nothing to weigh with: mass stays absent rather than invented.
         return None
-    shapes = [
-        (geometry_to_trimesh(shape.geometry, mesh_tolerance), shape.material)
-        for shape in part._iter_shapes()
-    ]
+    shapes = [(meshes[shape.name], shape.material) for shape in part._iter_shapes()]
     return resolve_mass(part.mass_properties, shapes, part_name=part.name)
 
 
@@ -879,18 +895,32 @@ def _attrs(prim: Usd.Prim, values: dict[str, object]) -> None:
         prim.CreateAttribute(f"articraft:{name}", types[type(value)], custom=True).Set(value)
 
 
-def _mesh_arrays(
-    mesh,
-) -> tuple[list[Gf.Vec3f], list[tuple[int, int, int]]]:
-    if mesh.vertices.size == 0 or mesh.faces.size == 0:
+def _write_mesh(
+    stage: Usd.Stage,
+    path: str,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    normals: np.ndarray,
+    interpolation: str,
+) -> UsdGeom.Mesh:
+    """Send whole arrays to USD instead of a Python object per corner."""
+    if not vertices.size or not faces.size:
         raise TypeError("shape produced no USD mesh triangles")
-    return (
-        [Gf.Vec3f(float(x), float(y), float(z)) for x, y, z in mesh.vertices],
-        [(int(face[0]), int(face[1]), int(face[2])) for face in mesh.faces],
-    )
+    points = Vt.Vec3fArray.FromNumpy(np.asarray(vertices, dtype=np.float32))
+    indices = Vt.IntArray.FromNumpy(np.asarray(faces, dtype=np.int32).ravel())
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.CreatePointsAttr(points)
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray(len(faces), 3))
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    mesh.CreateExtentAttr(UsdGeom.Mesh.ComputeExtent(points))
+    mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(normals))
+    mesh.SetNormalsInterpolation(interpolation)
+    mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
+    return mesh
 
 
-def _normal_crease_angle(geometry: Geometry) -> float:
+def _normal_crease_angle(geometry: bodies.Geometry) -> float:
     if isinstance(geometry, MeshGeometry) and geometry.normal_crease_angle is not None:
         return geometry.normal_crease_angle
     return math.radians(45.0)
@@ -906,24 +936,22 @@ def _normal_data(mesh, crease_angle: float) -> tuple[np.ndarray, str]:
     vertex_faces = np.asarray(mesh.vertex_faces, dtype=np.int64)
     face_areas = np.asarray(mesh.area_faces, dtype=np.float64)
     cosine = math.cos(crease_angle)
-    # Every corner's candidate faces at once: (face, corner, neighbor), with
-    # trimesh's -1 padding masked out. A corner averages the area-weighted
-    # normals of the neighbors within the crease angle of its own face.
-    adjacent = vertex_faces[faces]
-    valid = adjacent >= 0
-    safe = np.where(valid, adjacent, 0)
-    neighbor_normals = face_normals[safe]
-    aligned = valid & (np.einsum("fcnj,fj->fcn", neighbor_normals, face_normals) >= cosine)
-    weights = np.where(aligned, face_areas[safe], 0.0)
-    corner_normals = np.einsum("fcnj,fcn->fcj", neighbor_normals, weights)
-    lengths = np.linalg.norm(corner_normals, axis=2)
+    # Group corners by vertex degree. One fan hub must not pad every corner to its width.
+    vertices = faces.ravel()
+    degrees = np.count_nonzero(vertex_faces >= 0, axis=1)[vertices]
+    normals = np.empty((len(vertices), 3), dtype=np.float64)
+    for degree in np.unique(degrees):
+        corners = np.flatnonzero(degrees == degree)
+        neighbors = vertex_faces[vertices[corners], :degree]
+        adjacent = face_normals[neighbors]
+        aligned = np.einsum("cnj,cj->cn", adjacent, face_normals[corners // 3]) >= cosine
+        weights = np.where(aligned, face_areas[neighbors], 0.0)
+        normals[corners] = np.einsum("cnj,cn->cj", adjacent, weights)
+    lengths = np.linalg.norm(normals, axis=1)
     flat = lengths <= 1e-14
-    corner_normals = np.where(
-        flat[..., None],
-        np.broadcast_to(face_normals[:, None, :], corner_normals.shape),
-        corner_normals / np.where(flat, 1.0, lengths)[..., None],
-    )
-    return corner_normals.reshape((-1, 3)).astype(np.float32), UsdGeom.Tokens.faceVarying
+    normals[flat] = face_normals[np.flatnonzero(flat) // 3]
+    normals /= np.where(flat, 1.0, lengths)[:, None]
+    return normals.astype(np.float32), UsdGeom.Tokens.faceVarying
 
 
 def _body_state_payload(body: RigidBody) -> dict[str, object]:
@@ -1102,7 +1130,7 @@ def _validate_usdz(path: Path) -> None:
 def _audit_assembly_usdz(
     resolved: ResolvedRigidBodyAssembly,
     path: Path,
-    mesh_tolerance: float,
+    source: _SourceGeometry,
 ) -> AssemblyExportAudit:
     stage = Usd.Stage.Open(str(path))
     if stage is None:
@@ -1122,20 +1150,10 @@ def _audit_assembly_usdz(
     body_prims: dict[str, Usd.Prim] = {}
     joint_prims: dict[str, Usd.Prim] = {}
     found_shapes: set[tuple[str, str]] = set()
-    source_meshes: dict[tuple[str, str], trimesh.Trimesh] = {}
-    source_points: list[np.ndarray] = []
-    exported_points: list[np.ndarray] = []
+    exported_bounds: list[np.ndarray] = []
     triangle_count = 0
     normal_meshes = 0
     material_bindings = 0
-    transforms = resolved.world_transforms()
-    for body in resolved.rigid_bodies:
-        for shape in body._iter_shapes():
-            mesh = geometry_to_trimesh(shape.geometry, mesh_tolerance).copy()
-            mesh.apply_transform(transforms[body.name])
-            source_meshes[(body.name, shape.name)] = mesh
-            source_points.append(np.asarray(mesh.vertices, dtype=np.float64))
-
     cache = UsdGeom.XformCache(  # pyright: ignore[reportAttributeAccessIssue]
         Usd.TimeCode.Default()  # pyright: ignore[reportAttributeAccessIssue]
     )
@@ -1164,7 +1182,8 @@ def _audit_assembly_usdz(
         # Gf matrices act on row vectors, so points transform as p @ M.
         matrix = np.asarray(cache.GetLocalToWorldTransform(prim), dtype=np.float64)
         local_points = np.asarray(points, dtype=np.float64)
-        exported_points.append(local_points @ matrix[:3, :3] + matrix[3, :3])
+        world = local_points @ matrix[:3, :3] + matrix[3, :3]
+        exported_bounds.append(np.asarray(_point_bounds(world)))
         normals = mesh.GetNormalsAttr().Get()
         if normals is None or len(normals) == 0:
             raise RuntimeError(f"USDZ audit found a mesh without normals at {prim.GetPath()}")
@@ -1173,10 +1192,10 @@ def _audit_assembly_usdz(
             raise RuntimeError(f"USDZ audit found non-right-handed winding at {prim.GetPath()}")
         if UsdShade.MaterialBindingAPI(prim).GetDirectBindingRel("").GetTargets():
             material_bindings += 1
-        source = source_meshes.get(selector)
-        if source is None:
+        count = source.triangles.get(selector)
+        if count is None:
             raise RuntimeError(f"USDZ audit found an unexpected mesh {selector!r}")
-        if len(source.faces) != len(faces) // 3:
+        if count != len(faces) // 3:
             raise RuntimeError(f"USDZ audit triangle mismatch for {selector!r}")
 
     if set(body_prims) != expected_bodies:
@@ -1247,9 +1266,9 @@ def _audit_assembly_usdz(
             f"USDZ audit material binding mismatch: "
             f"expected={expected_materials} found={material_bindings}"
         )
-    source_bounds = _point_bounds(np.concatenate(source_points, axis=0))
-    package_bounds = _point_bounds(np.concatenate(exported_points, axis=0))
-    tolerance = max(mesh_tolerance * 2.0, 1e-6)
+    source_bounds = _point_bounds(np.concatenate(source.bounds, axis=0))
+    package_bounds = _point_bounds(np.concatenate(exported_bounds, axis=0))
+    tolerance = max(source.tolerance * 2.0, 1e-6)
     if not np.allclose(source_bounds, package_bounds, rtol=1e-6, atol=tolerance):
         raise RuntimeError(
             f"USDZ audit bounds mismatch: source={source_bounds!r} package={package_bounds!r}"

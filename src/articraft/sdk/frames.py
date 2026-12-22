@@ -6,15 +6,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
-from build123d import Axis, Location, Plane, Vector
-from build123d.topology import Edge, Face, Shape, Vertex
 from scipy.spatial.transform import Rotation  # pyright: ignore[reportMissingTypeStubs]
 
+import articraft.sdk as sdk
 from articraft.sdk._mesh.core import MeshGeometry
 from articraft.sdk._values import _as_vec3 as _vec3
 from articraft.sdk.errors import ValidationError
 
 if TYPE_CHECKING:
+    from build123d import Axis, Location, Plane, Vector
+    from build123d.topology import Edge, Face, Shape
+
     from articraft.sdk.bodies import RigidBody
 
 Vec3: TypeAlias = tuple[float, float, float]
@@ -32,14 +34,24 @@ class JointFrame:
         object.__setattr__(self, "rpy", _vec3(self.rpy, field_name="joint frame rpy"))
 
 
-FrameSource: TypeAlias = (
-    JointFrame | Location | Plane | Axis | Vector | Shape | MeshGeometry | Sequence[float] | None
-)
+_MeshOrPoint: TypeAlias = MeshGeometry | Sequence[float] | None
+
+if TYPE_CHECKING:
+    FrameSource: TypeAlias = JointFrame | Location | Plane | Axis | Vector | Shape | _MeshOrPoint
+
+
+def __getattr__(name: str) -> object:
+    if name == "FrameSource":
+        from build123d import Axis, Location, Plane, Vector
+        from build123d.topology import Shape
+
+        return JointFrame | Location | Plane | Axis | Vector | Shape | _MeshOrPoint
+    raise AttributeError(name)
 
 
 @dataclass(frozen=True, slots=True)
 class _WorldEndpoint:
-    def at(self, source: FrameSource = None) -> BodyFrame:
+    def at(self, source: sdk.frames.FrameSource = None) -> BodyFrame:
         """Bind a frame to the USD world endpoint."""
 
         return BodyFrame(self, _as_joint_frame(source))
@@ -76,11 +88,24 @@ class BodyFrame:
         return self.frame.rpy
 
 
-def _as_joint_frame(source: FrameSource) -> JointFrame:
+def _as_joint_frame(source: sdk.frames.FrameSource) -> JointFrame:
     if source is None:
         return JointFrame()
     if isinstance(source, JointFrame):
         return source
+    if isinstance(source, MeshGeometry):
+        source.validate()
+        if not source.vertices:
+            raise ValidationError("mesh frame source must contain vertices")
+        vertices = np.asarray(source.vertices, dtype=np.float64)
+        center = (vertices.min(axis=0) + vertices.max(axis=0)) * 0.5
+        return JointFrame(xyz=_vec3(center, field_name="mesh bounds center"))
+    if isinstance(source, (Sequence, np.ndarray)):
+        return JointFrame(xyz=_vec3(source, field_name="body frame point"))
+
+    from build123d import Axis, Location, Plane
+    from build123d.topology import Edge, Face, Shape, Vertex
+
     if isinstance(source, Plane | Axis):
         return _location_frame(source.location)
     if isinstance(source, Location):
@@ -95,13 +120,6 @@ def _as_joint_frame(source: FrameSource) -> JointFrame:
         return JointFrame(
             xyz=_vec3(source.bounding_box().center(), field_name="shape bounds center")
         )
-    if isinstance(source, MeshGeometry):
-        source.validate()
-        if not source.vertices:
-            raise ValidationError("mesh frame source must contain vertices")
-        vertices = np.asarray(source.vertices, dtype=np.float64)
-        center = (vertices.min(axis=0) + vertices.max(axis=0)) * 0.5
-        return JointFrame(xyz=_vec3(center, field_name="mesh bounds center"))
     return JointFrame(xyz=_vec3(source, field_name="body frame point"))
 
 
@@ -114,6 +132,8 @@ def _face_location(face: Face) -> Location:
     the rotation axis, positioned where the face sits along it. A flat face
     keeps its center and normal.
     """
+
+    from build123d import Axis, Plane, Vector
 
     rotation_axis = face.axis_of_rotation
     if rotation_axis is None:
@@ -132,6 +152,8 @@ def _edge_location(edge: Edge) -> Location:
     yield is never the hinge a rim is selected for. A straight or freeform
     edge keeps its midpoint and tangent.
     """
+
+    from build123d import Axis
 
     if str(edge.geom_type).rsplit(".", 1)[-1] in {"CIRCLE", "ELLIPSE"}:
         return Axis(edge.arc_center, edge.normal()).location

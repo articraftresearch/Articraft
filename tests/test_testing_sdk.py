@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from unittest.mock import patch
 
 import pytest
 from build123d import Axis, Box, Pos
@@ -20,6 +21,7 @@ from articraft.sdk import (
     RigidBodyAssembly,
     SphereGeometry,
     TestContext,
+    _collision,
 )
 
 
@@ -126,6 +128,36 @@ def test_named_shape_queries_and_world_bounds() -> None:
         ctx.shape_world_bounds("root", "missing")
 
 
+def test_closest_shapes_keep_the_first_tie_and_skip_only_impossible_pairs() -> None:
+    model = RigidBodyAssembly("nearest")
+    a, b = model.rigid_body("a"), model.rigid_body("b")
+    add_box(a, "origin")
+    for name, x in (("first", 4.0), ("far", 6.0), ("near", 2.0), ("tie", -2.0)):
+        add_box(b, name, x=x)
+    fixed(model, "attach", a, b)
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    expected = kernel.distance_between("a", "b", {}, shape_b="near")
+    with patch.object(_collision, "_distance_entries", wraps=_collision._distance_entries) as query:
+        assert kernel.distance_between("a", "b", {}) == expected
+        assert kernel.pair_distances({}) == [expected]
+    assert query.call_count == 6  # Both searches skip only "far".
+
+
+def test_closest_shapes_use_the_pose_and_keep_collision_contacts() -> None:
+    model = RigidBodyAssembly("moving")
+    a, b = model.rigid_body("a"), model.rigid_body("b")
+    add_box(a, "origin")
+    add_box(b, "handle", x=2.0)
+    add_box(b, "panel", x=7.0)
+    model.joint("move", a.at(), b.at(), dofs=(JointDOF(JointAxis.TRANS_X),))
+    ctx = TestContext(model)
+    assert ctx.distance_between(a, b).shape_b == "handle"
+    with ctx.pose({"move": -6.5}):
+        nearest = ctx.distance_between(a, b)
+        assert nearest.shape_b == "panel"
+        assert nearest.collided and nearest.contacts
+
+
 def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
     model = RigidBodyAssembly("state")
     body = model.rigid_body("body")
@@ -158,6 +190,19 @@ def test_geometry_checks_select_the_same_shape_in_a_placed_body() -> None:
             check(shape="left")
         with pytest.raises(ValidationError, match="unknown shape"):
             check("body", shape="missing")
+
+
+def test_expected_bounds_keep_world_coordinates_and_failure_details() -> None:
+    model = RigidBodyAssembly("bounds")
+    body = model.rigid_body("shelf")
+    add_box(body, "left", x=-1.0)
+    add_box(body, "right", x=1.0)
+    ctx = TestContext(model)
+    with ctx.state(model.physics_state({body: JointFrame(xyz=(2.0, 0.0, 0.0))})):
+        assert ctx.expect_bounds(minimum=(0.5, -0.5, -0.5), maximum=(3.5, 0.5, 0.5))
+        bounds = ctx.measure_geometry(body, shape="right").bounds
+        assert not ctx.expect_bounds(body, shape="right", maximum=(3.0, 0.5, 0.5))
+        assert f"bounds={bounds!r}" in str(ctx.report().failures[0])
 
 
 def test_world_bounds_transform_large_mesh_without_runtime_warnings() -> None:
@@ -644,6 +689,20 @@ def _swing_arm() -> RigidBodyAssembly:
     return model
 
 
+def test_scale_check_solves_each_pose_once_for_all_shapes() -> None:
+    ctx = TestContext(_swing_arm())
+    kernel = ctx._kernel()
+    with patch.object(kernel, "world_transforms", wraps=kernel.world_transforms) as solve:
+        assert ctx.warn_if_absurd_dimensions(max_dimension=1.2)
+        assert not ctx.report().warnings
+        with ctx.pose(hinge=0.5):
+            assert ctx.warn_if_absurd_dimensions(max_dimension=1.2)
+        assert ctx.report().warnings == (
+            "Scale warning:\nabsurd dimension: 'arm'/'body' spans 1.357m",
+        )
+        assert solve.call_count == 2
+
+
 def test_failed_pose_leaves_an_enclosing_state_intact() -> None:
     model = RigidBodyAssembly("state_guard")
     body = model.rigid_body("body")
@@ -777,3 +836,68 @@ def test_open_mesh_buried_in_a_solid_reads_as_collision() -> None:
 
     assert context.expect_collision("outer", "inner")
     assert not context.expect_no_collision("outer", "inner")
+
+
+def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> None:
+    model = RigidBodyAssembly("islands")
+    base = model.rigid_body("base")
+    for i, x in enumerate((0, 1, -20, -21, 21, 22)):
+        add_box(base, f"b{i}", x=x)
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    with (
+        patch.object(_collision, "_mesh_to_bvh", wraps=_collision._mesh_to_bvh) as build,
+        patch.object(_collision, "_object_distance", wraps=_collision._object_distance) as distance,
+    ):
+        kernel.part_world_bounds("base", {})
+        assert not build.called
+        groups = kernel.disconnected_geometry_islands(contact_tol=0.001)
+        assert distance.call_count < 15
+        assert build.call_count == 6
+        assert kernel.disconnected_geometry_islands(contact_tol=19.0) == []
+        assert build.call_count == 6
+    assert groups[0].disconnected == (
+        "b2 nearest=b3 distance=0",
+        "b3 nearest=b2 distance=0",
+        "b4 nearest=b5 distance=0",
+        "b5 nearest=b4 distance=0",
+    )
+
+
+def test_only_one_closed_island_keeps_its_collision_mesh() -> None:
+    import trimesh
+
+    sphere = trimesh.creation.icosphere(subdivisions=2)
+    (single,) = _collision._split_mesh(sphere)
+    assert single is sphere
+
+    other = sphere.copy().apply_translation([4, 0, 0])
+    assert len(_collision._split_mesh(sphere + other)) == 2
+
+
+def test_open_island_still_gets_repaired() -> None:
+    import trimesh
+
+    pytest.importorskip("networkx")  # Required by trimesh.fill_holes.
+    sphere = trimesh.creation.icosphere(subdivisions=2)
+    sphere.update_faces(list(range(len(sphere.faces) - 1)))
+    (repaired,) = _collision._split_mesh(sphere)
+    assert repaired.is_watertight
+    assert not sphere.is_watertight
+
+
+def test_baseline_keeps_raw_mesh_defects_and_custom_tessellation() -> None:
+    model = RigidBodyAssembly("mixed")
+    base = model.rigid_body("base")
+    raw = BoxGeometry((1, 1, 1))
+    raw.vertices.append((5, 5, 5))
+    base.add(raw, name="unused")
+    custom = Box(2, 2, 2)
+    base.add(custom, name="custom")
+
+    with patch.object(custom, "tessellate", wraps=custom.tessellate) as convert:
+        ctx = TestContext(model)
+        ctx.describe()
+        ctx._baseline_cad()
+        assert not ctx.fail_if_mesh_unhealthy()
+        assert convert.call_count == 2
+    assert "unused_vertices" in ctx.report().failures[0].details

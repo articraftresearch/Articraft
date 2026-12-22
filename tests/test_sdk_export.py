@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import math
 
+import numpy as np
 import pytest
+import trimesh
 from build123d import Box, Pos
 from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdValidation
 
@@ -14,6 +16,7 @@ from articraft.sdk import (
     JointDOF,
     JointFrame,
     Material,
+    MeshGeometry,
     RigidBodyAssembly,
 )
 from articraft.sdk.export import export_assembly
@@ -65,6 +68,43 @@ def test_export_writes_rigid_part_bodies_and_named_child_meshes(tmp_path) -> Non
         (math.pi / 4.0, 0.2, 0.3), (0.0, 1.0, 0.0)
     )
     assert math.isclose(joint.GetUpperLimitAttr().Get(), math.degrees(1.57), abs_tol=1e-5)
+
+
+@pytest.mark.parametrize("crease", [0.0, math.pi])
+def test_export_keeps_vertex_order_and_normal_interpolation(tmp_path, crease: float) -> None:
+    model = RigidBodyAssembly("sample")
+    box = BoxGeometry((0.2, 0.3, 0.75)).translate(-0.125, 0.1, -0.02)
+    geometry = MeshGeometry(box.vertices, box.faces, normal_crease_angle=crease)
+    model.rigid_body("body").add(geometry, name="block")
+    result = export_assembly(model, tmp_path)
+    stage = Usd.Stage.Open(str(result.usdz))
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/World/sample/rigid_bodies/body/shapes/block"))
+    source = geometry.to_trimesh()
+    points = np.asarray(source.vertices, dtype=np.float32)
+    np.testing.assert_array_equal(mesh.GetPointsAttr().Get(), points)
+    np.testing.assert_array_equal(mesh.GetFaceVertexCountsAttr().Get(), [3] * len(source.faces))
+    np.testing.assert_array_equal(mesh.GetFaceVertexIndicesAttr().Get(), source.faces.ravel())
+    np.testing.assert_array_equal(mesh.GetExtentAttr().Get(), [points.min(0), points.max(0)])
+    if crease == 0:
+        assert mesh.GetNormalsInterpolation() == "faceVarying"
+        normals = np.repeat(source.face_normals, 3, axis=0)
+    else:
+        assert mesh.GetNormalsInterpolation() == "vertex"
+        normals = source.vertex_normals
+    np.testing.assert_array_equal(mesh.GetNormalsAttr().Get(), normals.astype(np.float32))
+
+
+def test_crease_normals_keep_face_order_at_a_fan_and_its_rim() -> None:
+    mesh = trimesh.creation.cylinder(radius=0.1, height=0.15, sections=65)
+    normals, interpolation = export_module._normal_data(mesh, math.pi / 4)
+    assert interpolation == "faceVarying"
+    for index, vertex in enumerate(mesh.faces.ravel()):
+        own = mesh.face_normals[index // 3]
+        neighbors = mesh.vertex_faces[vertex]
+        faces = neighbors[neighbors >= 0]
+        smooth = faces[mesh.face_normals[faces] @ own >= math.cos(math.pi / 4)]
+        weighted = mesh.face_normals[smooth].T @ mesh.area_faces[smooth]
+        np.testing.assert_allclose(normals[index], weighted / np.linalg.norm(weighted), atol=1e-7)
 
 
 def test_export_preserves_numbered_usdz_outputs(tmp_path) -> None:

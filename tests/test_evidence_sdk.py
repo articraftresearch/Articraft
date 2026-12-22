@@ -282,3 +282,36 @@ def test_reference_reticles_use_normalized_coordinates(tmp_path: Path) -> None:
         ImagePoint(1.1, 0.5)
     with pytest.raises(ValidationError, match=r"\.png"):
         annotate_image(source, (), tmp_path / "marked.jpg")
+
+
+@pytest.mark.parametrize("projection", ["orthographic", "perspective"])
+def test_strip_shares_one_mesh_per_shape_and_keeps_poses_distinct(
+    projection, tmp_path: Path, monkeypatch
+) -> None:
+    from articraft.sdk import visual
+
+    calls = []
+    convert = visual.geometry_to_trimesh
+
+    def record(geometry, tolerance):
+        calls.append(tolerance)
+        return convert(geometry, tolerance)
+
+    monkeypatch.setattr(visual, "geometry_to_trimesh", record)
+    painted = []
+    raster = visual._raster_mesh
+
+    def observe(image, depth, triangles, shades, valid, item, perspective):
+        painted.append(item.part)
+        raster(image, depth, triangles, shades, valid, item, perspective)
+
+    monkeypatch.setattr(visual, "_raster_mesh", observe)
+    view = ModelView.front(width=180, height=140, projection=projection)
+    strip = MotionStripView("slide", positions=(0, 1, 0), view=view)
+    output = render_view(_slider_model(), strip, tmp_path / "slide.png", mesh_tolerance=0.002)
+    assert calls == [0.002, 0.002]
+    assert painted == ["base", "slider", "slider", "slider"]
+    frame = np.asarray(Image.open(output))[26:]
+    step = view.width + strip.gap
+    np.testing.assert_array_equal(frame[:, : view.width], frame[:, 2 * step :])
+    assert np.any(frame[:, : view.width] != frame[:, step : step + view.width])

@@ -63,3 +63,24 @@ def test_a_mesh_without_faces_or_with_a_non_finite_vertex_is_refused(bad) -> Non
 def test_every_sdk_export_resolves() -> None:
     assert set(sdk.__all__) == set(sdk._HOME)
     assert all(getattr(sdk, name) is not None for name in sdk.__all__)
+
+
+def test_only_build_collision_trees_for_possible_contacts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from articraft.sdk import _overlap
+
+    board = _box((1.0, 1.0, 1.0), (0, 0, 0))
+    shelf = _box((1.0, 1.0, 1.0), (0, 0, 2))
+    left = _box((0.1, 0.1, 0.1), (0.49, 0, 0))
+    right = _box((0.1, 0.1, 0.1), (-0.49, 0, 0))
+    made: list[trimesh.Trimesh] = []
+    build = _overlap._mesh_to_bvh
+
+    def counted(mesh: trimesh.Trimesh) -> object:
+        made.append(mesh)
+        return build(mesh)
+
+    monkeypatch.setattr(_overlap, "_mesh_to_bvh", counted)
+    hits = mesh_overlaps({"cabinet": [shelf, board], "handles": [left, right]})
+    assert [(hit.shape_a, hit.shape_b) for hit in hits] == [("1", "0"), ("1", "1")]
+    assert len(made) == 3
+    assert {id(m) for m in made} == {id(board), id(left), id(right)}

@@ -297,7 +297,7 @@ def _check_holes_fit(outer: list[Vec2], holes: list[list[Vec2]]) -> None:
         return
 
     def section(ring: list[Vec2]) -> manifold3d.CrossSection:
-        return manifold3d.CrossSection([np.asarray(ring, dtype=np.float64)])
+        return manifold3d.CrossSection([cast("DoubleNx2[int]", np.asarray(ring, dtype=np.float64))])
 
     outline = section(outer)
     # Scale the tolerance to the profile, so the same check reads a millimetre
@@ -358,6 +358,7 @@ class MeshGeometry:
     _revision: ClassVar[int] = 0
     _array_cache: ClassVar[tuple[int, np.ndarray, np.ndarray] | None] = None
     _watertight_cache: ClassVar[tuple[int, bool] | None] = None
+    _clean_at: ClassVar[float | None] = None
 
     def __post_init__(self) -> None:
         vertices, faces = _validated_mesh_arrays(self.vertices, self.faces)
@@ -370,21 +371,16 @@ class MeshGeometry:
         object.__setattr__(self, "_revision", 0)
         object.__setattr__(self, "_array_cache", None)
         object.__setattr__(self, "_watertight_cache", None)
+        object.__setattr__(self, "_clean_at", None)
         object.__setattr__(
             self,
             "vertices",
-            _RevisionList(
-                ((float(vertex[0]), float(vertex[1]), float(vertex[2])) for vertex in vertices),
-                changed=self._mark_changed,
-            ),
+            _RevisionList(vertices.tolist(), changed=self._mark_changed),
         )
         object.__setattr__(
             self,
             "faces",
-            _RevisionList(
-                ((int(face[0]), int(face[1]), int(face[2])) for face in faces),
-                changed=self._mark_changed,
-            ),
+            _RevisionList(faces.tolist(), changed=self._mark_changed),
         )
         self._store_array_cache(vertices, faces)
 
@@ -403,6 +399,7 @@ class MeshGeometry:
         object.__setattr__(self, "_revision", self._revision + 1)
         object.__setattr__(self, "_array_cache", None)
         object.__setattr__(self, "_watertight_cache", None)
+        object.__setattr__(self, "_clean_at", None)
 
     def _store_array_cache(self, vertices: np.ndarray, faces: np.ndarray) -> None:
         vertices.setflags(write=False)
@@ -451,8 +448,8 @@ class MeshGeometry:
         normal_crease_angle: float | None = None,
     ) -> MeshGeometry:
         return cls(
-            vertices=[(float(v[0]), float(v[1]), float(v[2])) for v in vertices],
-            faces=[(int(f[0]), int(f[1]), int(f[2])) for f in faces],
+            vertices=vertices.tolist(),
+            faces=faces.tolist(),
             normal_crease_angle=normal_crease_angle,
         )
 
@@ -635,8 +632,6 @@ class RoundedBoxGeometry(MeshGeometry):
         tolerance: float = 0.0005,
         angular_tolerance: float = 0.08,
     ):
-        from build123d import Box
-
         dimensions = _vec3(size, name="size")
         if any(value <= 0.0 for value in dimensions):
             raise ValueError("rounded box size values must be positive")
@@ -645,14 +640,52 @@ class RoundedBoxGeometry(MeshGeometry):
             raise ValueError("rounded box radius must be finite and positive")
         if radius >= min(dimensions) * 0.5:
             raise ValueError("rounded box radius must be less than half its smallest size")
-        box = Box(*dimensions)
-        rounded = box.fillet(radius, box.edges())
-        converted = build123d_to_mesh(
-            rounded,
-            tolerance=tolerance,
-            angular_tolerance=angular_tolerance,
+        if not all(math.isfinite(v) and v > 0 for v in (tolerance, angular_tolerance)):
+            raise ValueError("tessellation tolerances must be positive")
+        # On a unit cube face each cell's centre is within 1/(sqrt(2)*steps)
+        # of its corners. Normalizing only shortens that chord.
+        error = min(tolerance, 0.00002)
+        steps = math.ceil(
+            max(8, math.pi / (2 * angular_tolerance), 0.5 * math.sqrt(radius / error))
         )
-        super().__init__(converted.vertices, converted.faces)
+        vertices, faces = _rounded_box(dimensions, radius, steps)
+        super().__init__(vertices.tolist(), faces.tolist())
+
+
+def _rounded_box(size: Vec3, radius: float, steps: int) -> tuple[np.ndarray, np.ndarray]:
+    """Project six welded grids onto a sphere and separate the octants by the flat spans."""
+    from articraft.sdk._mesh.health import DEFAULT_SLIVER_QUALITY
+
+    # A fillet chord can be as short as radius / (2 * steps). Split long flats
+    # so their triangles meet the same quality floor as the curved patches.
+    chord = radius / (2 * steps)
+    target = math.sqrt(3) * chord / DEFAULT_SLIVER_QUALITY
+    spans = math.ceil(max(size) / max(target, max(size) / steps))
+    flat = np.arange(-spans, spans + 1, 2) / spans
+    edge = np.arange(2, steps + 2)
+    axis = np.concatenate((-edge[::-1], flat, edge))
+    u, v = np.meshgrid(axis, axis, indexing="ij")
+    w = np.full_like(u, steps + 1)
+    patches = []
+    for sign in (1, -1):
+        face = np.stack((sign * u, v, sign * w), axis=-1).reshape(-1, 3)
+        patches.extend(np.roll(face, shift, axis=1) for shift in range(3))
+    grid, ids = np.unique(np.concatenate(patches), axis=0, return_inverse=True)
+    inner = np.clip(grid, -1, 1)
+    normal = grid - inner
+    vertices = inner * (np.asarray(size) / 2 - radius)
+    vertices += radius * normal / np.linalg.norm(normal, axis=1, keepdims=True)
+
+    # Use the outward diagonal in each quadrant to keep the surface convex.
+    index = np.arange(u.size).reshape(u.shape)
+    a, b = index[:-1, :-1], index[1:, :-1]
+    c, d = index[1:, 1:], index[:-1, 1:]
+    triangles = np.where(
+        (u[:-1, :-1] * v[:-1, :-1] < 0)[..., None],
+        np.stack((a, b, d, d, b, c), axis=-1),
+        np.stack((a, b, c, a, c, d), axis=-1),
+    )
+    return vertices, ids.reshape(6, -1)[:, triangles].reshape(-1, 3)
 
 
 class CylinderGeometry(MeshGeometry):
@@ -881,6 +914,40 @@ def _cap_connector(
 
 
 class LatheGeometry(MeshGeometry):
+    @classmethod
+    def rounded_cylinder(
+        cls,
+        radius: float,
+        height: float,
+        rim_radius: float,
+        *,
+        tolerance: float = 0.00002,
+    ) -> LatheGeometry:
+        """Revolve a solid cylinder with tangent quarter-rounds at both ends."""
+        if not all(math.isfinite(v) and v > 0 for v in (radius, height, rim_radius, tolerance)):
+            raise ValueError("cylinder dimensions and tolerance must be finite and positive")
+        half = height / 2
+        if rim_radius >= min(radius, half):
+            raise ValueError("rim_radius must be less than the radius and half the height")
+
+        def quarter_steps(r: float) -> int:
+            # Split the chord error budget equally between the rim and the revolution.
+            angle = math.asin(math.sqrt(min(1.0, tolerance / (4 * r))))
+            return math.ceil(math.pi / (8 * angle))
+
+        steps = max(12, quarter_steps(rim_radius))
+        arc = []
+        for i in range(steps + 1):
+            angle = math.pi * i / (2 * steps)
+            arc.append(
+                (
+                    radius - rim_radius + rim_radius * math.cos(angle),
+                    half - rim_radius + rim_radius * math.sin(angle),
+                )
+            )
+        profile = [(0.0, -half), *((r, -z) for r, z in reversed(arc)), *arc, (0.0, half)]
+        return cls(profile, segments=4 * max(40, quarter_steps(radius)))
+
     @classmethod
     def from_shell_profiles(
         cls,
@@ -1494,6 +1561,43 @@ class ExtrudeWithHolesGeometry(MeshGeometry):
         super().__init__(vertices, faces)
 
 
+def _tessellate(
+    shape: Shape, tolerance: float, angular_tolerance: float | None = None
+) -> tuple[list[Vec3], list[Face]]:
+    from build123d.topology import Shape
+
+    angles = () if angular_tolerance is None else (angular_tolerance,)
+    # Only OCP shapes support direct OCP face reads. build123d 0.15 uses nanocct.
+    standard = getattr(shape.tessellate, "__func__", None) is Shape.tessellate
+    if not standard or not type(shape.wrapped).__module__.startswith("OCP."):
+        points, faces = shape.tessellate(tolerance, *angles)
+        return [(v.X, v.Y, v.Z) for v in points], faces
+
+    from OCP.BRep import BRep_Tool  # pyright: ignore[reportAttributeAccessIssue]
+    from OCP.TopAbs import TopAbs_REVERSED  # pyright: ignore[reportAttributeAccessIssue]
+    from OCP.TopLoc import TopLoc_Location  # pyright: ignore[reportAttributeAccessIssue]
+
+    shape.mesh(tolerance, *angles)
+    vertices: list[Vec3] = []
+    triangles: list[Face] = []
+    for face in shape.faces():
+        location = TopLoc_Location()
+        surface = BRep_Tool.Triangulation_s(face.wrapped, location)
+        transform = location.Transformation()
+        offset = len(vertices) - 1
+        vertices.extend(
+            surface.Node(i).Transformed(transform).Coord() for i in range(1, surface.NbNodes() + 1)
+        )
+        # Index the known triangle count to avoid iterator teardown on every CAD face.
+        reversed_face = face.wrapped.Orientation() == TopAbs_REVERSED
+        for i in range(1, surface.NbTriangles() + 1):
+            a, b, c = surface.Triangle(i).Get()
+            if reversed_face:
+                b, c = c, b
+            triangles.append((a + offset, b + offset, c + offset))
+    return vertices, triangles
+
+
 def build123d_to_mesh(
     shape: Shape, *, tolerance: float = 0.0001, angular_tolerance: float = 0.1
 ) -> MeshGeometry:
@@ -1516,36 +1620,45 @@ def build123d_to_mesh(
             raise ValidationError("build123d shape is not valid")
     except AttributeError:
         pass
-    vertices, faces = shape.tessellate(float(tolerance), float(angular_tolerance))
+    vertices, faces = _tessellate(shape, float(tolerance), float(angular_tolerance))
     if not vertices or not faces:
         raise ValidationError("build123d shape tessellated to an empty mesh")
-    geometry = MeshGeometry(
-        vertices=[(float(vertex.X), float(vertex.Y), float(vertex.Z)) for vertex in vertices],
-        faces=[(int(face[0]), int(face[1]), int(face[2])) for face in faces],
-    )
-    return _from_created(geometry.to_trimesh(process=True))
+    points, triangles = _validated_mesh_arrays(vertices, faces)
+    mesh = trimesh.Trimesh(vertices=points, faces=triangles, process=True, validate=True)
+    return _from_created(mesh)
 
 
 def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
     """Convert either supported SDK geometry type to the shared mesh representation."""
 
-    from build123d.topology import Shape
+    if isinstance(geometry, MeshGeometry):
+        mesh = geometry.to_trimesh()
+        if geometry._clean_at == trimesh.constants.tol.merge:
+            return mesh
+    else:
+        from build123d.topology import Shape
 
-    if isinstance(geometry, Shape):
-        vertices, faces = geometry.tessellate(tolerance)
+        if not isinstance(geometry, Shape):
+            raise ValidationError("geometry must be a build123d Shape or MeshGeometry")
+
+        vertices, faces = _tessellate(geometry, tolerance)
         if not vertices or not faces:
             raise ValidationError("build123d shape produced an empty mesh")
-        raw_vertices = np.asarray([[v.X, v.Y, v.Z] for v in vertices], dtype=np.float64)
+        raw_vertices = np.asarray(vertices, dtype=np.float64)
         raw_faces = np.asarray(faces, dtype=np.int32)
-        mesh = trimesh.Trimesh(vertices=raw_vertices, faces=raw_faces, process=False)
-    elif isinstance(geometry, MeshGeometry):
-        mesh = geometry.to_trimesh()
-    else:
-        raise ValidationError("geometry must be a build123d Shape or MeshGeometry")
+        # A rounded CAD pole can have two corners at exactly the same point.
+        a, b, c = raw_vertices[raw_faces.T]
+        collapsed = (a == b).all(1) | (b == c).all(1) | (a == c).all(1)
+        mesh = trimesh.Trimesh(vertices=raw_vertices, faces=raw_faces[~collapsed], process=False)
     mesh.merge_vertices()
     mesh.remove_unreferenced_vertices()
     if mesh.vertices.size == 0 or mesh.faces.size == 0:
         raise ValidationError("geometry produced an empty mesh")
+    if isinstance(geometry, MeshGeometry):
+        # Checks, export and previews each get a fresh mesh. Only skip identical cleanup.
+        vertices, faces = geometry._mesh_arrays()
+        if np.array_equal(vertices, mesh.vertices) and np.array_equal(faces, mesh.faces):
+            object.__setattr__(geometry, "_clean_at", trimesh.constants.tol.merge)
     return mesh
 
 

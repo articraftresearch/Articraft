@@ -623,3 +623,73 @@ def test_serialize_test_report_assigns_failure_provenance_at_worker_boundary() -
         "tests",
         "compiler",
     ]
+
+
+def test_physics_export_reuses_only_the_current_post_test_mass(tmp_path, monkeypatch) -> None:
+    from articraft.compiler.worker import compile_run
+    from articraft.sdk import export, testing
+    from articraft.sdk.mass import resolve_mass
+
+    weights = []
+
+    def measured(*args, **kwargs):
+        resolved = resolve_mass(*args, **kwargs)
+        weights.append(resolved.mass)
+        return resolved
+
+    monkeypatch.setattr(testing, "resolve_mass", measured)
+    monkeypatch.setattr(export, "resolve_mass", measured)
+    run = LocalWorkspace(output_dir=tmp_path).create_run("weigh")
+    for mass in (2.0, 4.0):
+        write_main(
+            run,
+            f"""from articraft.sdk import BoxGeometry, MassProperties, RigidBodyAssembly, TestContext
+object_model = RigidBodyAssembly("weights")
+body = object_model.rigid_body("body", mass_properties=MassProperties(mass=1.0))
+body.add(BoxGeometry((0.2, 0.1, 0.05)), name="box")
+
+def run_tests():
+    ctx = TestContext(object_model)
+    ctx.fail_if_parts_have_no_mass()
+    body.mass_properties = MassProperties(mass={mass})
+    return ctx.report()
+""",
+        )
+        assert compile_run(run, physics_enabled=True)["status"] == "success"
+        manifest = json.loads((run / "result/model.json").read_text())
+        assert manifest["rigid_bodies"][0]["mass"]["kilograms"] == mass
+
+    assert weights == [1.0, 2.0, 1.0, 4.0]
+
+
+def test_one_cad_tessellation_after_authored_tests_per_compile(tmp_path) -> None:
+    from unittest.mock import patch
+
+    from articraft.compiler.worker import compile_run
+    from articraft.sdk._mesh import core
+
+    run_dir = LocalWorkspace(output_dir=tmp_path).create_run("plate")
+    write_main(
+        run_dir,
+        """from build123d import Box, Location
+from articraft.sdk import Material, RigidBodyAssembly, TestContext
+
+object_model = RigidBodyAssembly("plate")
+base = object_model.rigid_body("base")
+base.add(Box(1, 1, 1), name="cube", material=Material.ALUMINUM)
+
+def run_tests():
+    ctx = TestContext(object_model)
+    ctx.describe()
+    base.shape("cube").move(Location((3, 0, 0)))
+    return ctx.report()
+""",
+    )
+    with patch.object(core, "_tessellate", wraps=core._tessellate) as convert:
+        for attempt in (1, 2):
+            result = compile_run(run_dir, physics_enabled=True)
+            assert result["status"] == "success", result["error"]
+            manifest = json.loads(Path(result["manifest"]).read_bytes())
+            assert manifest["rigid_bodies"][0]["mass"]["center_of_mass"] == [3, 0, 0]
+            # Authored code gets its own conversion before the shared compiler pass.
+            assert convert.call_count == 2 * attempt

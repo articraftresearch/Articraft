@@ -231,47 +231,114 @@ def _render_model(
     view: ModelView,
     pose: dict[str, float],
     mesh_tolerance: float,
-    *,
-    fit_vertices: np.ndarray | None = None,
 ) -> Image.Image:
     _validate_size(view.width, view.height)
-    meshes = _world_meshes(
-        model,
-        pose,
-        mesh_tolerance,
-        color_by=view.color_by,
-        paint=True,
-        selected_parts=view.selected_parts,
-        selected_shapes=view.selected_shapes,
-    )
-    vertices = np.concatenate([np.asarray(item.mesh.vertices) for item in meshes], axis=0)
-    fit = vertices if fit_vertices is None else fit_vertices
-    center = (fit.min(axis=0) + fit.max(axis=0)) * 0.5
+    meshes = _world_meshes(model, pose, mesh_tolerance, view)
+    vertices = np.concatenate([item.mesh.vertices for item in meshes])
+    return _render_frames(model, view, [pose], meshes, vertices[None])[0]
+
+
+def _render_frames(
+    model: RigidBodyAssembly,
+    view: ModelView,
+    poses: list[dict[str, float]],
+    meshes: list[_RenderMesh],
+    frames: np.ndarray,
+) -> list[Image.Image]:
+    """Fit one camera to the whole motion, keeping each frame's positions for shading."""
+    fit = frames.reshape(-1, 3)
+    low, high = fit.min(axis=0), fit.max(axis=0)
+    center = (low + high) * 0.5
+    radius = max(float(np.linalg.norm(high - low)), 1e-6)
     forward, right, camera_up = _camera_basis(view.direction, view.up)
-    combined = np.concatenate((vertices, fit), axis=0)
-    combined_projection = _project_points(
-        combined,
+    projected = _project_points(
+        fit,
         center,
         right,
         camera_up,
         forward,
         projection=view.projection,
+        perspective_radius=radius,
     )
-    projected = combined_projection[: len(vertices)]
-    fit_projection = combined_projection[len(vertices) :]
-    scale, offset = _fit_projection(fit_projection[:, :2], view.width, view.height)
-    image_array = np.empty((view.height, view.width, 3), dtype=np.uint8)
-    image_array[:] = np.asarray(view.background, dtype=np.uint8)
-    depth_buffer = np.full((view.height, view.width), np.inf, dtype=np.float64)
+    scale, offset = _fit_projection(projected[:, :2], view.width, view.height)
+    projected[:, 0] = projected[:, 0] * scale + offset[0]
+    projected[:, 1] = -projected[:, 1] * scale + offset[1]
+    images = []
+    shaded = _shaded_frames(view, meshes, frames, projected.reshape(frames.shape))
+    for pose, vertices, image in zip(poses, frames, shaded, strict=True):
+        draw = ImageDraw.Draw(image)
+        if view.show_bounds:
+            corners = _bounds_corners(vertices.min(axis=0), vertices.max(axis=0))
+            box = _project_points(
+                corners, center, right, camera_up, forward, projection=view.projection
+            )
+            box[:, 0] = box[:, 0] * scale + offset[0]
+            box[:, 1] = -box[:, 1] * scale + offset[1]
+            _draw_bounds(draw, box)
+        if view.show_joints:
+            _draw_joints(
+                draw,
+                model,
+                pose,
+                center,
+                right,
+                camera_up,
+                forward,
+                view.projection,
+                scale,
+                offset,
+                radius,
+            )
+        _draw_overlays(draw, view, center, right, camera_up, forward, scale, offset, radius)
+        images.append(image)
+    return images
 
+
+def _shaded_frames(
+    view: ModelView,
+    meshes: list[_RenderMesh],
+    frames: np.ndarray,
+    screens: np.ndarray,
+) -> Iterator[Image.Image]:
+    """Draw stationary meshes once, only up to the first moving mesh to preserve depth ties."""
+    first = offset = 0
+    if len(frames) > 1:
+        for item in meshes:
+            end = offset + len(item.mesh.vertices)
+            if not np.all(frames[1:, offset:end] == frames[0, offset:end]):
+                break
+            if not np.all(screens[1:, offset:end] == screens[0, offset:end]):
+                break
+            first += 1
+            offset = end
+
+    base = np.empty((view.height, view.width, 3), dtype=np.uint8)
+    base[:] = view.background
+    depth = np.full((view.height, view.width), np.inf, dtype=np.float64)
+    if first:
+        _shade(view, meshes[:first], frames[0], screens[0], base, depth)
+    for i, (vertices, screen) in enumerate(zip(frames, screens, strict=True)):
+        last = i + 1 == len(frames)
+        pixels = base if last else base.copy()
+        z = depth if last else depth.copy()
+        _shade(view, meshes[first:], vertices[offset:], screen[offset:], pixels, z)
+        yield Image.fromarray(pixels, mode="RGB")
+
+
+def _shade(
+    view: ModelView,
+    meshes: list[_RenderMesh],
+    vertices: np.ndarray,
+    projected: np.ndarray,
+    image_array: np.ndarray,
+    depth_buffer: np.ndarray,
+) -> None:
     vertex_offset = 0
     light = _normalize((0.4, -0.5, 1.0), "light")
     for item in meshes:
-        mesh_vertices = np.asarray(item.mesh.vertices)
-        count = len(mesh_vertices)
-        screen = projected[vertex_offset : vertex_offset + count].copy()
-        screen[:, 0] = screen[:, 0] * scale + offset[0]
-        screen[:, 1] = -screen[:, 1] * scale + offset[1]
+        count = len(item.mesh.vertices)
+        mesh_vertices = vertices[vertex_offset : vertex_offset + count]
+        screen = projected[vertex_offset : vertex_offset + count]
         vertex_offset += count
         triangles = screen[np.asarray(item.mesh.faces)]
         world_triangles = mesh_vertices[np.asarray(item.mesh.faces)]
@@ -292,43 +359,6 @@ def _render_model(
             item,
             view.projection == "perspective",
         )
-
-    image = Image.fromarray(image_array, mode="RGB")
-    draw = ImageDraw.Draw(image)
-    if view.show_bounds:
-        corners = _bounds_corners(vertices.min(axis=0), vertices.max(axis=0))
-        box = _project_points(
-            corners, center, right, camera_up, forward, projection=view.projection
-        )
-        box[:, 0] = box[:, 0] * scale + offset[0]
-        box[:, 1] = -box[:, 1] * scale + offset[1]
-        _draw_bounds(draw, box)
-    if view.show_joints:
-        _draw_joints(
-            draw,
-            model,
-            pose,
-            center,
-            right,
-            camera_up,
-            forward,
-            view.projection,
-            scale,
-            offset,
-            max(float(np.linalg.norm(np.ptp(fit, axis=0))), 1e-6),
-        )
-    _draw_overlays(
-        draw,
-        view,
-        center,
-        right,
-        camera_up,
-        forward,
-        scale,
-        offset,
-        max(float(np.linalg.norm(np.ptp(fit, axis=0))), 1e-6),
-    )
-    return image
 
 
 def _render_section(
@@ -355,14 +385,7 @@ def _render_section(
     if abs(float(horizontal @ normal)) > 1e-6 or abs(float(vertical @ normal)) > 1e-6:
         raise ValidationError("section horizontal and vertical axes must lie in the plane")
 
-    meshes = _world_meshes(
-        model,
-        pose,
-        mesh_tolerance,
-        color_by=view.color_by,
-        selected_parts=view.selected_parts,
-        selected_shapes=view.selected_shapes,
-    )
+    meshes = _world_meshes(model, pose, mesh_tolerance, view)
     projected_segments: list[tuple[np.ndarray, tuple[int, int, int]]] = []
     for item in meshes:
         segments = trimesh.intersections.mesh_plane(
@@ -424,33 +447,23 @@ def _render_motion_strip(
         positions = [
             min(max(low + (high - low) * index / (count - 1), low), high) for index in range(count)
         ]
-    frames: list[Image.Image] = []
-    fit_vertices: list[np.ndarray] = []
-    for value in positions:
-        pose = {**base_pose, dof_id: float(value)}
-        meshes = _world_meshes(
-            model,
-            pose,
-            mesh_tolerance,
-            color_by=view.view.color_by,
-            selected_parts=view.view.selected_parts,
-            selected_shapes=view.view.selected_shapes,
-        )
-        fit_vertices.extend(np.asarray(item.mesh.vertices) for item in meshes)
-    shared_fit = np.concatenate(fit_vertices, axis=0)
-    for value in positions:
-        pose = {**base_pose, dof_id: float(value)}
-        frame = _render_model(
-            model,
-            view.view,
-            pose,
-            mesh_tolerance,
-            fit_vertices=shared_fit,
-        )
+    _validate_size(view.view.width, view.view.height)
+    kernel = MeshCollisionKernel(model, mesh_tolerance=mesh_tolerance)
+    local = _local_meshes(kernel, view.view)
+    poses = [{**base_pose, dof_id: float(value)} for value in positions]
+    vertices = np.empty((len(poses), sum(len(item.mesh.vertices) for item in local), 3))
+    for frame_vertices, pose in zip(vertices, poses, strict=True):
+        transforms = kernel.world_transforms(pose)
+        offset = 0
+        for item in local:
+            points = trimesh.transform_points(item.mesh.vertices, transforms[item.part])
+            frame_vertices[offset : offset + len(points)] = points
+            offset += len(points)
+    frames = _render_frames(model, view.view, poses, local, vertices)
+    for value, frame in zip(positions, frames, strict=True):
         draw = ImageDraw.Draw(frame)
         draw.rectangle((0, 0, frame.width, 25), fill=(255, 255, 255))
         draw.text((8, 6), f"{dof_id} = {value:.4g}", fill=(25, 25, 25))
-        frames.append(frame)
     width = sum(frame.width for frame in frames) + view.gap * (len(frames) - 1)
     height = max(frame.height for frame in frames)
     strip = Image.new("RGB", (width, height), view.background)
@@ -465,18 +478,23 @@ def _world_meshes(
     model: RigidBodyAssembly,
     pose: dict[str, float],
     mesh_tolerance: float,
-    *,
-    color_by: ColorMode,
-    paint: bool = False,
-    selected_parts: tuple[str, ...],
-    selected_shapes: tuple[tuple[str, str], ...],
+    view: ModelView | SectionView,
 ) -> list[_RenderMesh]:
-    bodies = model.resolve().rigid_bodies
-    selected = set(selected_parts)
-    selected_shape_set = set(selected_shapes)
+    kernel = MeshCollisionKernel(model, mesh_tolerance=mesh_tolerance)
+    transforms = kernel.world_transforms(pose)
+    meshes = _local_meshes(kernel, view)
+    for item in meshes:
+        item.mesh.apply_transform(transforms[item.part])
+    return meshes
+
+
+def _local_meshes(kernel: MeshCollisionKernel, view: ModelView | SectionView) -> list[_RenderMesh]:
+    bodies = kernel.resolved.rigid_bodies
+    selected = set(view.selected_parts)
+    selected_shape_set = set(view.selected_shapes)
     known = {(part.name, name) for part in bodies for name in part.shapes}
     unknown = sorted(selected - {part.name for part in bodies}) + [
-        pair for pair in selected_shapes if pair not in known
+        pair for pair in view.selected_shapes if pair not in known
     ]
     if unknown:
         # A misspelled name would otherwise just render less, and look like a model defect.
@@ -485,7 +503,6 @@ def _world_meshes(
             "selected_parts takes rigid body names and selected_shapes takes "
             f"(rigid body, shape) pairs; this model has {sorted(known)[:12]!r}"
         )
-    transforms = MeshCollisionKernel(model, mesh_tolerance=mesh_tolerance).world_transforms(pose)
     rendered: list[_RenderMesh] = []
     for part in bodies:
         if selected and part.name not in selected:
@@ -493,21 +510,20 @@ def _world_meshes(
         for shape in part._iter_shapes():
             if selected_shape_set and (part.name, shape.name) not in selected_shape_set:
                 continue
-            mesh = geometry_to_trimesh(shape.geometry, mesh_tolerance).copy()
+            mesh = geometry_to_trimesh(shape.geometry, kernel.mesh_tolerance)
             appearance = shape.display_material
             texture = None
-            if color_by == "material" and appearance is not None:
-                if paint and shape.textures:
+            if view.color_by == "material" and appearance is not None:
+                if isinstance(view, ModelView) and shape.textures:
                     texture = bake_texture(mesh, shape.textures, appearance.base_color)
                 color = cast(
                     tuple[int, int, int],
                     tuple(round(value * 255) for value in appearance.base_color[:3]),
                 )
-            elif color_by == "shape":
+            elif view.color_by == "shape":
                 color = _stable_color(f"{part.name}/{shape.name}")
             else:
                 color = _stable_color(part.name)
-            mesh.apply_transform(transforms[part.name])
             rendered.append(_RenderMesh(part.name, shape.name, mesh, color, texture))
     if not rendered:
         raise ValidationError("visual selection did not match any geometry")

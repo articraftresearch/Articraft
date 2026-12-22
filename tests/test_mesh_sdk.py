@@ -5,7 +5,8 @@ from typing import Any
 
 import numpy as np
 import pytest
-from build123d import Box, Pos
+import trimesh
+from build123d import Box, Cylinder, Pos, Rot
 
 from articraft.errors import ValidationError
 from articraft.sdk import (
@@ -29,6 +30,7 @@ from articraft.sdk import (
     WirePolylineGeometry,
     analyze_mesh_health,
 )
+from articraft.sdk._mesh.core import _tessellate, geometry_to_trimesh
 from articraft.sdk.mesh import (
     LoftSection,
     SectionLoftSpec,
@@ -120,6 +122,46 @@ def test_primitive_builders_make_watertight_solids(geometry: MeshGeometry) -> No
     assert geometry.is_watertight
 
 
+@pytest.mark.parametrize(
+    ("size", "radius", "angle"),
+    [
+        ((0.010, 0.005, 0.002), 0.0008, 0.32),
+        ((0.6, 0.004, 0.48), 0.0016, 0.32),
+        ((0.050, 0.050, 0.050), 0.024, 0.32),
+        ((0.8, 0.020, 1.8), 0.003, 0.08),
+        ((0.4, 0.4, 0.008), 0.0005, 0.08),
+    ],
+)
+def test_rounded_box_has_convex_connected_fillets(
+    size: tuple[float, float, float], radius: float, angle: float
+) -> None:
+    shape = RoundedBoxGeometry(size, radius, angular_tolerance=angle)
+    assert analyze_mesh_health(shape).healthy
+    mesh = shape.to_trimesh()
+    assert mesh.is_volume and mesh.is_convex and mesh.euler_number == 2
+    np.testing.assert_allclose(mesh.extents, size, atol=1e-12)
+
+    # The rounded surface is one radius from the inner box, including at the corners.
+    inner = np.asarray(size) / 2 - radius
+    samples = np.vstack(
+        (mesh.vertices, mesh.triangles_center, mesh.vertices[mesh.edges_unique].mean(axis=1))
+    )
+    distance = np.linalg.norm(np.maximum(np.abs(samples) - inner, 0), axis=1)
+    np.testing.assert_allclose(distance, radius, atol=0.00002, rtol=0)
+
+
+def test_rounded_box_density_follows_linear_and_angular_tolerances() -> None:
+    size = (0.08, 0.05, 0.04)
+    coarse = RoundedBoxGeometry(size, 0.008, angular_tolerance=0.32)
+    angular = RoundedBoxGeometry(size, 0.008, angular_tolerance=0.1)
+    fine = RoundedBoxGeometry(size, 0.008, tolerance=0.000003, angular_tolerance=0.32)
+    assert len(coarse.faces) < len(angular.faces) < len(fine.faces)
+    with pytest.raises(ValueError, match="tolerances"):
+        RoundedBoxGeometry(size, 0.008, angular_tolerance=0.0)
+    with pytest.raises(ValueError, match="tolerances"):
+        RoundedBoxGeometry(size, 0.008, tolerance=math.inf)
+
+
 def test_smooth_form_primitives_expose_shape_and_density_controls() -> None:
     rounded = RoundedBoxGeometry(
         (0.1, 0.06, 0.04),
@@ -187,6 +229,32 @@ def test_profile_and_spline_helpers_are_deterministic() -> None:
     assert bezier_2d[-1] == (0.2, 0.0)
     assert bezier_3d[-1] == (0.2, 0.0, 0.0)
     assert arc[-1] == pytest.approx((0.0, 1.0, 0.0), abs=1e-8)
+
+
+def test_rounded_cylinder_keeps_the_envelope_and_resolves_both_rims() -> None:
+    radius, height, rim = 0.042, 0.006, 0.002
+    cap = LatheGeometry.rounded_cylinder(radius, height, rim).to_trimesh()
+    assert cap.is_volume and cap.is_convex
+    np.testing.assert_allclose(cap.bounds, [[-radius, -radius, -0.003], [radius, radius, 0.003]])
+    points = np.vstack((cap.vertices, cap.triangles_center, cap.vertices[cap.edges_unique].mean(1)))
+    radial = np.linalg.norm(points[:, :2], axis=1) - (radius - rim)
+    axial = np.abs(points[:, 2]) - (height / 2 - rim)
+    # Distance from the inner cylinder equals the rim radius on the exact surface.
+    distances = np.hypot(np.maximum(radial, 0), np.maximum(axial, 0))
+    np.testing.assert_allclose(distances, rim, atol=0.00002, rtol=0)
+    finer = LatheGeometry.rounded_cylinder(radius, height, rim, tolerance=0.000002)
+    assert len(finer.faces) > len(cap.faces)
+
+
+@pytest.mark.parametrize(
+    ("radius", "height", "rim", "tolerance"),
+    [(1, 3, 1, 0.1), (1, 1, 0.5, 0.1), (1, 1, 0, 0.1), (1, 1, 0.1, 0), (1, math.inf, 0.1, 0.1)],
+)
+def test_rounded_cylinder_needs_room_for_both_fillets(
+    radius: float, height: float, rim: float, tolerance: float
+) -> None:
+    with pytest.raises(ValueError):
+        LatheGeometry.rounded_cylinder(radius, height, rim, tolerance=tolerance)
 
 
 def test_lathe_shell_rejects_round_cap_between_axis_points() -> None:
@@ -571,6 +639,36 @@ def test_build123d_conversion_keeps_shape_location() -> None:
     assert geometry.is_watertight
 
 
+def test_cad_face_order_winding_and_coordinates_match_build123d() -> None:
+    plate = Box(0.4, 0.2, 0.02) - Pos(0.1, 0, 0) * Cylinder(0.03, 0.04)
+    placed = Pos(1.1, 2.2, 3.3) * Rot(18, 24, 32) * plate
+    points, faces = _tessellate(placed, 0.001, 0.3)
+    expected, winding = placed.tessellate(0.001, 0.3)
+
+    assert points == [(v.X, v.Y, v.Z) for v in expected]
+    assert faces == winding
+
+
+def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
+    source = BoxGeometry((0.5, 0.6, 0.7)).to_trimesh()
+    geometry = MeshGeometry.from_trimesh(source)
+    original = geometry.to_trimesh()
+    source.vertices[:] += 2.0
+    source.faces[0] = source.faces[1]
+
+    assert isinstance(geometry.vertices[0], tuple)
+    assert isinstance(geometry.faces[0], tuple)
+    assert type(geometry.vertices[0][0]) is float
+    assert type(geometry.faces[0][0]) is int
+    np.testing.assert_array_equal(geometry.vertices, original.vertices)
+    np.testing.assert_array_equal(geometry.faces, original.faces)
+    geometry.vertices[0] = (0.1, 0.2, 0.3)
+    geometry.faces[0] = geometry.faces[2]
+    updated = geometry.to_trimesh()
+    np.testing.assert_array_equal(updated.vertices[0], geometry.vertices[0])
+    np.testing.assert_array_equal(updated.faces[0], geometry.faces[2])
+
+
 def test_side_loft_split_and_resample_helpers() -> None:
     sections = [
         (-0.1, -0.02, 0.02, 0.08),
@@ -835,3 +933,42 @@ def test_extrude_still_accepts_holes_that_fit() -> None:
     assert solid.is_watertight
     assert solid.euler_number == -2  # one solid, genus two: 2 - 2 * holes
     assert solid.volume == pytest.approx((0.0036 - 2 * 0.0001) * 0.01)
+
+
+def test_repeat_conversion_reuses_cleanliness_until_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    geometry = BoxGeometry((1, 1, 1))
+    merge = trimesh.Trimesh.merge_vertices
+    calls = 0
+
+    def count(mesh: trimesh.Trimesh) -> None:
+        nonlocal calls
+        calls += 1
+        merge(mesh)
+
+    monkeypatch.setattr(trimesh.Trimesh, "merge_vertices", count)
+    first = geometry_to_trimesh(geometry, 0.001)
+    first.apply_translation((1, 2, 3))
+    other = geometry_to_trimesh(geometry, 0.001)
+    np.testing.assert_array_equal(other.vertices, geometry.vertices)
+    assert calls == 1
+
+    geometry.vertices.append((3, 4, 5))
+    assert len(geometry_to_trimesh(geometry, 0.001).vertices) == 8
+    geometry.vertices.pop()
+    geometry_to_trimesh(geometry, 0.001)
+    monkeypatch.setattr(trimesh.constants.tol, "merge", 1e-5)
+    geometry_to_trimesh(geometry, 0.001)
+    assert calls == 4
+
+
+def test_changing_faces_invalidates_cleanup_without_rewriting_source() -> None:
+    mesh = BoxGeometry((1, 1, 1))
+    assert len(geometry_to_trimesh(mesh, 0.01).vertices) == 8
+    mesh.faces[:] = mesh.faces[:1]
+    for _ in range(2):
+        cleaned = geometry_to_trimesh(mesh, 0.01)
+        assert len(cleaned.vertices) == 3
+        assert len(mesh.vertices) == 8
+    mesh.faces.clear()
+    with pytest.raises(ValidationError, match="empty mesh"):
+        geometry_to_trimesh(mesh, 0.01)
