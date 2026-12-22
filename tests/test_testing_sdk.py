@@ -883,3 +883,21 @@ def test_open_island_still_gets_repaired() -> None:
     (repaired,) = _collision._split_mesh(sphere)
     assert repaired.is_watertight
     assert not sphere.is_watertight
+
+
+def test_baseline_keeps_raw_mesh_defects_and_custom_tessellation() -> None:
+    model = RigidBodyAssembly("mixed")
+    base = model.rigid_body("base")
+    raw = BoxGeometry((1, 1, 1))
+    raw.vertices.append((5, 5, 5))
+    base.add(raw, name="unused")
+    custom = Box(2, 2, 2)
+    base.add(custom, name="custom")
+
+    with patch.object(custom, "tessellate", wraps=custom.tessellate) as convert:
+        ctx = TestContext(model)
+        ctx.describe()
+        ctx._baseline_cad()
+        assert not ctx.fail_if_mesh_unhealthy()
+        assert convert.call_count == 2
+    assert "unused_vertices" in ctx.report().failures[0].details

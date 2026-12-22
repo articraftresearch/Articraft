@@ -160,6 +160,9 @@ class TestContext:
     _state: PhysicsState | None = field(default=None, init=False, repr=False)
     _metrics: list[TestMetric] = field(default_factory=list)
     _artifacts: list[TestArtifact] = field(default_factory=list)
+    _cad: dict[tuple[str, str], trimesh.Trimesh] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _kernel_cache: MeshCollisionKernel | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1211,6 +1214,20 @@ class TestContext:
             )
         return self._record("check_model_valid", True)
 
+    def _baseline_cad(self) -> dict[tuple[str, str], trimesh.Trimesh]:
+        """Keep the native CAD meshes measured after authored tests for this compile only."""
+        from build123d.topology import Shape
+
+        for part, name, geometry in self._selected_geometries(None, None):
+            if (
+                isinstance(geometry, Shape)
+                and getattr(geometry.tessellate, "__func__", None) is Shape.tessellate
+                and getattr(geometry.mesh, "__func__", None) is Shape.mesh
+                and getattr(geometry.faces, "__func__", None) is Shape.faces
+            ):
+                self._cad[part, name] = self._kernel()._local_mesh(geometry).mesh
+        return self._cad
+
     def fail_if_mesh_unhealthy(
         self,
         part: RigidBodyRef | None = None,
@@ -1222,7 +1239,9 @@ class TestContext:
         findings: list[str] = []
         allowed_findings: list[str] = []
         for part_name, shape_name, geometry in self._selected_geometries(part, shape):
-            report = analyze_mesh_health(geometry, tolerance=self.mesh_tolerance)
+            # MeshGeometry must be checked raw, before vertex cleanup.
+            check = self._cad.get((part_name, shape_name), geometry)
+            report = analyze_mesh_health(check, tolerance=self.mesh_tolerance)
             for finding in report.findings:
                 line = (
                     f"part={part_name!r} shape={shape_name!r} "
@@ -1259,7 +1278,11 @@ class TestContext:
                 checked[part.name] = resolve_mass(
                     part.mass_properties,
                     [
-                        (geometry_to_trimesh(shape.geometry, self.mesh_tolerance), shape.material)
+                        (
+                            self._cad.get((part.name, shape.name))
+                            or geometry_to_trimesh(shape.geometry, self.mesh_tolerance),
+                            shape.material,
+                        )
                         for shape in part._iter_shapes()
                     ],
                     part_name=part.name,

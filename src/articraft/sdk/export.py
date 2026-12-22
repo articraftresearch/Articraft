@@ -6,7 +6,7 @@ import json
 import math
 import shutil
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -87,16 +87,20 @@ class AssemblyExportResult:
 
 @dataclass
 class _SourceGeometry:
-    """Keep only the source counts and world bounds for the independent USDZ audit."""
+    """One export, including any CAD and masses checked by the compiler."""
 
-    tolerance: float
+    tolerance: float = DEFAULT_MESH_TOLERANCE
+    cad: dict[tuple[str, str], trimesh.Trimesh] = field(default_factory=dict)
+    masses: dict[str, ResolvedMass] = field(default_factory=dict)
     triangles: dict[tuple[str, str], int] = field(default_factory=dict)
     bounds: list[np.ndarray] = field(default_factory=list)
 
     def meshes(self, part: RigidBody, transform: np.ndarray) -> dict[str, trimesh.Trimesh]:
         meshes = {}
         for shape in part._iter_shapes():
-            mesh = geometry_to_trimesh(shape.geometry, self.tolerance)
+            mesh = self.cad.get((part.name, shape.name))
+            if mesh is None:
+                mesh = geometry_to_trimesh(shape.geometry, self.tolerance)
             meshes[shape.name] = mesh
             self.triangles[part.name, shape.name] = len(mesh.faces)
             points = trimesh.transformations.transform_points(mesh.vertices, transform)
@@ -131,16 +135,15 @@ def export_assembly(
     """Publish a rigid-body graph as a validated USDZ package and manifest v2."""
 
     return _export_assembly(
-        assembly, output_dir, {}, mesh_tolerance=mesh_tolerance, textured=textured
+        assembly, output_dir, _SourceGeometry(mesh_tolerance), textured=textured
     )
 
 
 def _export_assembly(
     assembly: RigidBodyAssembly,
     output_dir: Path | str,
-    checked_masses: Mapping[str, ResolvedMass],
+    source: _SourceGeometry,
     *,
-    mesh_tolerance: float = DEFAULT_MESH_TOLERANCE,
     textured: bool = False,
 ) -> AssemblyExportResult:
     if not isinstance(assembly, RigidBodyAssembly):
@@ -152,12 +155,10 @@ def _export_assembly(
     manifest = root / "model.json"
     manifest_temp = manifest.with_name(f".{manifest.name}.tmp")
     try:
-        source = _SourceGeometry(mesh_tolerance)
         texture_report, masses = _write_assembly_usdz(
             resolved,
             usdz,
             source,
-            checked_masses,
             textured=textured,
         )
         audit = _audit_assembly_usdz(resolved, usdz, source)
@@ -217,7 +218,6 @@ def _write_assembly_usdz(
     resolved: ResolvedRigidBodyAssembly,
     path: Path,
     source: _SourceGeometry,
-    checked_masses: Mapping[str, ResolvedMass],
     *,
     textured: bool = False,
 ) -> tuple[TextureExportReport, dict[str, dict[str, object]]]:
@@ -253,7 +253,6 @@ def _write_assembly_usdz(
             resolved.rigid_bodies,
             transforms,
             source,
-            checked_masses,
             textured=textured,
             asset_dir=Path(temp_dir),
         )
@@ -286,7 +285,6 @@ def _write_body_geometry(
     bodies,
     transforms: dict[str, np.ndarray],
     source: _SourceGeometry,
-    checked_masses: Mapping[str, ResolvedMass],
     *,
     textured: bool = False,
     asset_dir: Path | None = None,
@@ -319,7 +317,7 @@ def _write_body_geometry(
         _attrs(part_prim, {"name": part.name})
         _write_body_state(UsdPhysics.RigidBodyAPI.Apply(part_prim), part.body_state)
         meshes = source.meshes(part, transforms[part.name])
-        resolved_mass = checked_masses.get(part.name) or _resolve_part_mass(part, meshes)
+        resolved_mass = source.masses.get(part.name) or _resolve_part_mass(part, meshes)
         if resolved_mass is not None:
             _write_mass(part_prim, resolved_mass)
             masses[part.name] = _mass_entry(part, resolved_mass)

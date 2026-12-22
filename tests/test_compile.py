@@ -660,3 +660,36 @@ def run_tests():
         assert manifest["rigid_bodies"][0]["mass"]["kilograms"] == mass
 
     assert weights == [1.0, 2.0, 1.0, 4.0]
+
+
+def test_one_cad_tessellation_after_authored_tests_per_compile(tmp_path) -> None:
+    from unittest.mock import patch
+
+    from articraft.compiler.worker import compile_run
+    from articraft.sdk._mesh import core
+
+    run_dir = LocalWorkspace(output_dir=tmp_path).create_run("plate")
+    write_main(
+        run_dir,
+        """from build123d import Box, Location
+from articraft.sdk import Material, RigidBodyAssembly, TestContext
+
+object_model = RigidBodyAssembly("plate")
+base = object_model.rigid_body("base")
+base.add(Box(1, 1, 1), name="cube", material=Material.ALUMINUM)
+
+def run_tests():
+    ctx = TestContext(object_model)
+    ctx.describe()
+    base.shape("cube").move(Location((3, 0, 0)))
+    return ctx.report()
+""",
+    )
+    with patch.object(core, "_tessellate", wraps=core._tessellate) as convert:
+        for attempt in (1, 2):
+            result = compile_run(run_dir, physics_enabled=True)
+            assert result["status"] == "success", result["error"]
+            manifest = json.loads(Path(result["manifest"]).read_bytes())
+            assert manifest["rigid_bodies"][0]["mass"]["center_of_mass"] == [3, 0, 0]
+            # Authored code gets its own conversion before the shared compiler pass.
+            assert convert.call_count == 2 * attempt
