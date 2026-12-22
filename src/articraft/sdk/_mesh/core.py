@@ -1532,7 +1532,10 @@ def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
             raise ValidationError("build123d shape produced an empty mesh")
         raw_vertices = np.asarray([[v.X, v.Y, v.Z] for v in vertices], dtype=np.float64)
         raw_faces = np.asarray(faces, dtype=np.int32)
-        mesh = trimesh.Trimesh(vertices=raw_vertices, faces=raw_faces, process=False)
+        # A rounded CAD pole can have two corners at exactly the same point.
+        a, b, c = raw_vertices[raw_faces.T]
+        collapsed = (a == b).all(1) | (b == c).all(1) | (a == c).all(1)
+        mesh = trimesh.Trimesh(vertices=raw_vertices, faces=raw_faces[~collapsed], process=False)
     elif isinstance(geometry, MeshGeometry):
         mesh = geometry.to_trimesh()
         if geometry._clean_at == trimesh.constants.tol.merge:

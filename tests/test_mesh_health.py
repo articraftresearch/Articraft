@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import numpy as np
+import pytest
 import trimesh
+from build123d import Box, Vector, fillet
 
 from articraft.sdk import (
     BoxGeometry,
+    Material,
     MeshGeometry,
     MeshHealthIssue,
     analyze_mesh_health,
 )
+from articraft.sdk._mesh.core import geometry_to_trimesh
+from articraft.sdk.errors import ValidationError
+from articraft.sdk.mass import resolve_mass
 from articraft.sdk.mesh import boolean_difference
 
 
@@ -138,3 +145,35 @@ def test_analyze_mesh_health_finds_inconsistent_winding() -> None:
 
     assert not report.winding_consistent
     assert MeshHealthIssue.INCONSISTENT_WINDING in report.issues
+
+
+def test_cad_fillet_poles_preserve_a_closed_solid_and_its_material_mass() -> None:
+    bar = Box(0.018, 0.164, 0.545)
+    rounded = fillet(bar.edges(), 0.008)
+    mesh = geometry_to_trimesh(rounded, 0.001)
+    assert analyze_mesh_health(rounded).healthy
+    assert mesh.is_volume
+    np.testing.assert_allclose(mesh.extents, (0.018, 0.164, 0.545), atol=1e-8)
+    mass = resolve_mass(None, [(mesh, Material.STEEL)], part_name="rail")
+    assert mass.mass == pytest.approx(rounded.volume * Material.STEEL.density, rel=0.001)
+
+
+def test_collapsed_triangle_in_an_authored_mesh_remains_an_error() -> None:
+    mesh = MeshGeometry(
+        vertices=[(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 0)],
+        faces=[(0, 1, 2), (0, 3, 1)],
+    )
+    converted = geometry_to_trimesh(mesh, 0.001)
+    assert MeshHealthIssue.DEGENERATE_FACES in analyze_mesh_health(converted).issues
+
+
+def test_cad_cleanup_keeps_near_coincident_corners_and_rejects_an_empty_solid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shape = Box(1, 1, 1)
+    points = [Vector(0, 0, 0), Vector(1, 0, 0), Vector(0, 1e-11, 0)]
+    monkeypatch.setattr(shape, "tessellate", lambda _: (points, [(0, 1, 2)]))
+    assert MeshHealthIssue.DEGENERATE_FACES in analyze_mesh_health(shape).issues
+    points[2] = points[0]
+    with pytest.raises(ValidationError, match="empty mesh"):
+        geometry_to_trimesh(shape, 0.001)
