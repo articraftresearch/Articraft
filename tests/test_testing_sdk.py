@@ -861,3 +861,25 @@ def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> Non
         "b4 nearest=b5 distance=0",
         "b5 nearest=b4 distance=0",
     )
+
+
+def test_only_one_closed_island_keeps_its_collision_mesh() -> None:
+    import trimesh
+
+    sphere = trimesh.creation.icosphere(subdivisions=2)
+    (single,) = _collision._split_mesh(sphere)
+    assert single is sphere
+
+    other = sphere.copy().apply_translation([4, 0, 0])
+    assert len(_collision._split_mesh(sphere + other)) == 2
+
+
+def test_open_island_still_gets_repaired() -> None:
+    import trimesh
+
+    pytest.importorskip("networkx")  # Required by trimesh.fill_holes.
+    sphere = trimesh.creation.icosphere(subdivisions=2)
+    sphere.update_faces(list(range(len(sphere.faces) - 1)))
+    (repaired,) = _collision._split_mesh(sphere)
+    assert repaired.is_watertight
+    assert not sphere.is_watertight

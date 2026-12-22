@@ -497,6 +497,11 @@ def _geometry_cache_key(geometry: Geometry, tolerance: float) -> tuple[object, .
 
 def _split_mesh(mesh: trimesh.Trimesh) -> list[trimesh.Trimesh]:
     try:
+        # Splitting a closed shell can reorder its faces and force a second collision tree.
+        if mesh.is_watertight and mesh.is_winding_consistent and mesh.referenced_vertices.all():
+            labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, len(mesh.faces))
+            if not labels.any():
+                return [mesh]
         split = list(mesh.split(only_watertight=False))
     except Exception:
         split = []
