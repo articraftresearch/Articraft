@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import trimesh
 from build123d import Box, Pos
 
 from articraft.errors import ValidationError
@@ -29,6 +30,7 @@ from articraft.sdk import (
     WirePolylineGeometry,
     analyze_mesh_health,
 )
+from articraft.sdk._mesh.core import geometry_to_trimesh
 from articraft.sdk.mesh import (
     LoftSection,
     SectionLoftSpec,
@@ -855,3 +857,42 @@ def test_extrude_still_accepts_holes_that_fit() -> None:
     assert solid.is_watertight
     assert solid.euler_number == -2  # one solid, genus two: 2 - 2 * holes
     assert solid.volume == pytest.approx((0.0036 - 2 * 0.0001) * 0.01)
+
+
+def test_repeat_conversion_reuses_cleanliness_until_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    geometry = BoxGeometry((1, 1, 1))
+    merge = trimesh.Trimesh.merge_vertices
+    calls = 0
+
+    def count(mesh: trimesh.Trimesh) -> None:
+        nonlocal calls
+        calls += 1
+        merge(mesh)
+
+    monkeypatch.setattr(trimesh.Trimesh, "merge_vertices", count)
+    first = geometry_to_trimesh(geometry, 0.001)
+    first.apply_translation((1, 2, 3))
+    other = geometry_to_trimesh(geometry, 0.001)
+    np.testing.assert_array_equal(other.vertices, geometry.vertices)
+    assert calls == 1
+
+    geometry.vertices.append((3, 4, 5))
+    assert len(geometry_to_trimesh(geometry, 0.001).vertices) == 8
+    geometry.vertices.pop()
+    geometry_to_trimesh(geometry, 0.001)
+    monkeypatch.setattr(trimesh.constants.tol, "merge", 1e-5)
+    geometry_to_trimesh(geometry, 0.001)
+    assert calls == 4
+
+
+def test_changing_faces_invalidates_cleanup_without_rewriting_source() -> None:
+    mesh = BoxGeometry((1, 1, 1))
+    assert len(geometry_to_trimesh(mesh, 0.01).vertices) == 8
+    mesh.faces[:] = mesh.faces[:1]
+    for _ in range(2):
+        cleaned = geometry_to_trimesh(mesh, 0.01)
+        assert len(cleaned.vertices) == 3
+        assert len(mesh.vertices) == 8
+    mesh.faces.clear()
+    with pytest.raises(ValidationError, match="empty mesh"):
+        geometry_to_trimesh(mesh, 0.01)

@@ -358,6 +358,7 @@ class MeshGeometry:
     _revision: ClassVar[int] = 0
     _array_cache: ClassVar[tuple[int, np.ndarray, np.ndarray] | None] = None
     _watertight_cache: ClassVar[tuple[int, bool] | None] = None
+    _clean_at: ClassVar[float | None] = None
 
     def __post_init__(self) -> None:
         vertices, faces = _validated_mesh_arrays(self.vertices, self.faces)
@@ -370,6 +371,7 @@ class MeshGeometry:
         object.__setattr__(self, "_revision", 0)
         object.__setattr__(self, "_array_cache", None)
         object.__setattr__(self, "_watertight_cache", None)
+        object.__setattr__(self, "_clean_at", None)
         object.__setattr__(
             self,
             "vertices",
@@ -397,6 +399,7 @@ class MeshGeometry:
         object.__setattr__(self, "_revision", self._revision + 1)
         object.__setattr__(self, "_array_cache", None)
         object.__setattr__(self, "_watertight_cache", None)
+        object.__setattr__(self, "_clean_at", None)
 
     def _store_array_cache(self, vertices: np.ndarray, faces: np.ndarray) -> None:
         vertices.setflags(write=False)
@@ -1532,12 +1535,19 @@ def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
         mesh = trimesh.Trimesh(vertices=raw_vertices, faces=raw_faces, process=False)
     elif isinstance(geometry, MeshGeometry):
         mesh = geometry.to_trimesh()
+        if geometry._clean_at == trimesh.constants.tol.merge:
+            return mesh
     else:
         raise ValidationError("geometry must be a build123d Shape or MeshGeometry")
     mesh.merge_vertices()
     mesh.remove_unreferenced_vertices()
     if mesh.vertices.size == 0 or mesh.faces.size == 0:
         raise ValidationError("geometry produced an empty mesh")
+    if isinstance(geometry, MeshGeometry):
+        # Checks, export and previews each get a fresh mesh. Only skip identical cleanup.
+        vertices, faces = geometry._mesh_arrays()
+        if np.array_equal(vertices, mesh.vertices) and np.array_equal(faces, mesh.faces):
+            object.__setattr__(geometry, "_clean_at", trimesh.constants.tol.merge)
     return mesh
 
 
