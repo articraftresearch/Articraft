@@ -571,6 +571,26 @@ def test_build123d_conversion_keeps_shape_location() -> None:
     assert geometry.is_watertight
 
 
+def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
+    source = BoxGeometry((0.5, 0.6, 0.7)).to_trimesh()
+    geometry = MeshGeometry.from_trimesh(source)
+    original = geometry.to_trimesh()
+    source.vertices[:] += 2.0
+    source.faces[0] = source.faces[1]
+
+    assert isinstance(geometry.vertices[0], tuple)
+    assert isinstance(geometry.faces[0], tuple)
+    assert type(geometry.vertices[0][0]) is float
+    assert type(geometry.faces[0][0]) is int
+    np.testing.assert_array_equal(geometry.vertices, original.vertices)
+    np.testing.assert_array_equal(geometry.faces, original.faces)
+    geometry.vertices[0] = (0.1, 0.2, 0.3)
+    geometry.faces[0] = geometry.faces[2]
+    updated = geometry.to_trimesh()
+    np.testing.assert_array_equal(updated.vertices[0], geometry.vertices[0])
+    np.testing.assert_array_equal(updated.faces[0], geometry.faces[2])
+
+
 def test_side_loft_split_and_resample_helpers() -> None:
     sections = [
         (-0.1, -0.02, 0.02, 0.08),

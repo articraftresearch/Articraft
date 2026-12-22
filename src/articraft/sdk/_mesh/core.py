@@ -297,7 +297,7 @@ def _check_holes_fit(outer: list[Vec2], holes: list[list[Vec2]]) -> None:
         return
 
     def section(ring: list[Vec2]) -> manifold3d.CrossSection:
-        return manifold3d.CrossSection([np.asarray(ring, dtype=np.float64)])
+        return manifold3d.CrossSection([cast("DoubleNx2[int]", np.asarray(ring, dtype=np.float64))])
 
     outline = section(outer)
     # Scale the tolerance to the profile, so the same check reads a millimetre
@@ -373,18 +373,12 @@ class MeshGeometry:
         object.__setattr__(
             self,
             "vertices",
-            _RevisionList(
-                ((float(vertex[0]), float(vertex[1]), float(vertex[2])) for vertex in vertices),
-                changed=self._mark_changed,
-            ),
+            _RevisionList(vertices.tolist(), changed=self._mark_changed),
         )
         object.__setattr__(
             self,
             "faces",
-            _RevisionList(
-                ((int(face[0]), int(face[1]), int(face[2])) for face in faces),
-                changed=self._mark_changed,
-            ),
+            _RevisionList(faces.tolist(), changed=self._mark_changed),
         )
         self._store_array_cache(vertices, faces)
 
@@ -451,8 +445,8 @@ class MeshGeometry:
         normal_crease_angle: float | None = None,
     ) -> MeshGeometry:
         return cls(
-            vertices=[(float(v[0]), float(v[1]), float(v[2])) for v in vertices],
-            faces=[(int(f[0]), int(f[1]), int(f[2])) for f in faces],
+            vertices=vertices.tolist(),
+            faces=faces.tolist(),
             normal_crease_angle=normal_crease_angle,
         )
 
@@ -1519,11 +1513,9 @@ def build123d_to_mesh(
     vertices, faces = shape.tessellate(float(tolerance), float(angular_tolerance))
     if not vertices or not faces:
         raise ValidationError("build123d shape tessellated to an empty mesh")
-    geometry = MeshGeometry(
-        vertices=[(float(vertex.X), float(vertex.Y), float(vertex.Z)) for vertex in vertices],
-        faces=[(int(face[0]), int(face[1]), int(face[2])) for face in faces],
-    )
-    return _from_created(geometry.to_trimesh(process=True))
+    points, triangles = _validated_mesh_arrays([(v.X, v.Y, v.Z) for v in vertices], faces)
+    mesh = trimesh.Trimesh(vertices=points, faces=triangles, process=True, validate=True)
+    return _from_created(mesh)
 
 
 def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
