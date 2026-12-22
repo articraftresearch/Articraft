@@ -1557,15 +1557,17 @@ def _tessellate(
     shape: Shape, tolerance: float, angular_tolerance: float | None = None
 ) -> tuple[list[Vec3], list[Face]]:
     from build123d.topology import Shape
+
+    angles = () if angular_tolerance is None else (angular_tolerance,)
+    # Only OCP shapes support direct OCP face reads. build123d 0.15 uses nanocct.
+    standard = getattr(shape.tessellate, "__func__", None) is Shape.tessellate
+    if not standard or not type(shape.wrapped).__module__.startswith("OCP."):
+        points, faces = shape.tessellate(tolerance, *angles)
+        return [(v.X, v.Y, v.Z) for v in points], faces
+
     from OCP.BRep import BRep_Tool  # pyright: ignore[reportAttributeAccessIssue]
     from OCP.TopAbs import TopAbs_REVERSED  # pyright: ignore[reportAttributeAccessIssue]
     from OCP.TopLoc import TopLoc_Location  # pyright: ignore[reportAttributeAccessIssue]
-
-    angles = () if angular_tolerance is None else (angular_tolerance,)
-    if getattr(shape.tessellate, "__func__", None) is not Shape.tessellate:
-        # A custom shape may supply its own triangulation.
-        points, faces = shape.tessellate(tolerance, *angles)
-        return [(v.X, v.Y, v.Z) for v in points], faces
 
     shape.mesh(tolerance, *angles)
     vertices: list[Vec3] = []
