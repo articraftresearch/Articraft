@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias, cast
@@ -10,7 +11,7 @@ import numpy as np
 import trimesh
 from PIL import Image, ImageDraw
 
-from articraft.sdk._bake import BakedTexture, bake_texture
+from articraft.sdk._bake import BakedTexture, bake_texture, pixel_batches, pixel_runs
 from articraft.sdk._collision import MeshCollisionKernel
 from articraft.sdk._mesh.core import geometry_to_trimesh
 from articraft.sdk.assembly import WORLD, Joint, JointAxis, RigidBodyAssembly, _frame_matrix
@@ -282,25 +283,15 @@ def _render_model(
         valid = lengths > 1e-14
         normals[valid] /= lengths[valid, None]
         shades = 0.42 + 0.58 * np.abs(normals @ light)
-        for index, (triangle, shade, is_valid) in enumerate(
-            zip(triangles, shades, valid, strict=True)
-        ):
-            if not is_valid:
-                continue
-            color = cast(
-                tuple[int, int, int],
-                tuple(int(np.clip(channel * float(shade), 0, 255)) for channel in item.color),
-            )
-            _raster_triangle(
-                image_array,
-                depth_buffer,
-                triangle,
-                color,
-                item.texture,
-                index,
-                float(shade),
-                view.projection == "perspective",
-            )
+        _raster_mesh(
+            image_array,
+            depth_buffer,
+            triangles,
+            shades,
+            valid,
+            item,
+            view.projection == "perspective",
+        )
 
     image = Image.fromarray(image_array, mode="RGB")
     draw = ImageDraw.Draw(image)
@@ -552,52 +543,153 @@ def _project_points(
     return np.column_stack((x * focal / depth, y * focal / depth, depth))
 
 
-def _raster_triangle(
+_FACE_BATCH = 8192
+_INSIDE_EPSILON = 1e-9
+
+
+def _raster_mesh(
     image: np.ndarray,
     depth_buffer: np.ndarray,
-    triangle: np.ndarray,
-    color: tuple[int, int, int],
-    texture: BakedTexture | None,
-    index: int,
-    shade: float,
+    triangles: np.ndarray,
+    shades: np.ndarray,
+    valid: np.ndarray,
+    item: _RenderMesh,
     perspective: bool,
 ) -> None:
     height, width = depth_buffer.shape
-    minimum = np.floor(triangle[:, :2].min(axis=0)).astype(int)
-    maximum = np.ceil(triangle[:, :2].max(axis=0)).astype(int)
-    x0, y0 = max(0, minimum[0]), max(0, minimum[1])
-    x1, y1 = min(width - 1, maximum[0]), min(height - 1, maximum[1])
-    if x1 < x0 or y1 < y0:
+    for start in range(0, len(triangles), _FACE_BATCH):
+        indices = start + np.flatnonzero(valid[start : start + _FACE_BATCH])
+        if not len(indices):
+            continue
+        group = triangles[indices]
+        # Only pixel centers inside the bounds can pass the barycentric test.
+        xy = group[:, :, :2]
+        low, high = xy.min(axis=1), xy.max(axis=1)
+        padding = 2 * _INSIDE_EPSILON * np.maximum(1, high - low)
+        lower = np.ceil(low - 0.5 - padding).astype(int).clip(0, (width, height))
+        upper = (np.floor(high - 0.5 + padding).astype(int) + 1).clip(0, (width, height))
+        colors = np.clip(shades[indices, None] * item.color, 0, 255).astype(np.uint8)
+        # A direct rectangular slice is cheaper for broad faces and preserves texture UVs.
+        if item.texture is not None or (upper - lower).prod(axis=1).mean() > 512:
+            for i, index in enumerate(indices):
+                _raster_triangle(
+                    image,
+                    depth_buffer,
+                    group[i],
+                    lower[i],
+                    upper[i],
+                    colors[i],
+                    item.texture,
+                    int(index),
+                    shades[index],
+                    perspective,
+                )
+            continue
+        for y, x, faces in _face_pixels(xy, lower, upper):
+            points = group[faces].transpose(1, 2, 0)
+            inside, depth, _ = _coverage(points, x, y, perspective)
+            _paint_closest(image, depth_buffer, y * width + x, faces, colors, inside, depth)
+
+
+def _face_pixels(
+    xy: np.ndarray, lower: np.ndarray, upper: np.ndarray
+) -> Iterator[tuple[np.ndarray, ...]]:
+    """Narrow the candidate rows of long diagonal faces before the exact coverage test."""
+    widths, heights = (upper - lower).T
+    rows = np.where(widths > 0, heights, 0)
+    if widths @ heights < max(4096, 5 * rows.sum()):
+        yield from pixel_batches(lower, upper)
         return
+
+    # x - slope*y is bounded by its extrema at the vertices. Use the tallest edge.
+    x, y = xy.transpose(2, 0, 1)
+    i = np.arange(len(xy))
+    a, b = y.argmin(axis=1), y.argmax(axis=1)
+    slope = (x[i, b] - x[i, a]) / np.maximum(1, y[i, b] - y[i, a])
+    intercepts = x - slope[:, None] * y
+    left, right = intercepts.min(axis=1), intercepts.max(axis=1)
+    padding = 1 + 2 * _INSIDE_EPSILON * (right - left)
+    for faces, offsets in pixel_runs(rows):
+        py = lower[faces, 1] + offsets
+        shift = slope[faces] * (py + 0.5) - 0.5
+        begin = np.ceil(shift + left[faces] - padding[faces]).astype(int)
+        end = np.floor(shift + right[faces] + padding[faces]).astype(int) + 1
+        begin = np.maximum(begin, lower[faces, 0])
+        end = np.minimum(end, upper[faces, 0])
+        for line, col in pixel_runs(np.maximum(0, end - begin)):
+            yield py[line], begin[line] + col, faces[line]
+
+
+def _coverage(
+    triangle: np.ndarray, x: np.ndarray, y: np.ndarray, perspective: bool
+) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, ...]]:
+    """Test pixel centers on a single triangle grid or on a batch of triangle samples."""
     a, b, c = triangle
     denominator = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
-    if abs(float(denominator)) <= 1e-12:
-        return
-    yy, xx = np.mgrid[y0 : y1 + 1, x0 : x1 + 1]
-    px = xx + 0.5
-    py = yy + 0.5
-    wa = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denominator
-    wb = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denominator
+    good = np.abs(denominator) > 1e-12
+    denominator = np.where(good, denominator, 1)
+    dx, dy = x + 0.5 - c[0], y + 0.5 - c[1]
+    wa = ((b[1] - c[1]) * dx + (c[0] - b[0]) * dy) / denominator
+    wb = ((c[1] - a[1]) * dx + (a[0] - c[0]) * dy) / denominator
     wc = 1.0 - wa - wb
-    inside = (wa >= -1e-9) & (wb >= -1e-9) & (wc >= -1e-9)
-    if not np.any(inside):
-        return
+    inside = good & (wa >= -_INSIDE_EPSILON) & (wb >= -_INSIDE_EPSILON) & (wc >= -_INSIDE_EPSILON)
     if perspective:
         inverse_depth = wa / a[2] + wb / b[2] + wc / c[2]
         depth = 1.0 / np.where(inside, inverse_depth, 1.0)
     else:
         depth = wa * a[2] + wb * b[2] + wc * c[2]
-    current = depth_buffer[y0 : y1 + 1, x0 : x1 + 1]
+    return inside, depth, (wa, wb, wc)
+
+
+def _paint_closest(
+    image: np.ndarray,
+    depth_buffer: np.ndarray,
+    pixels: np.ndarray,
+    faces: np.ndarray,
+    colors: np.ndarray,
+    inside: np.ndarray,
+    depth: np.ndarray,
+) -> None:
+    z = depth_buffer.reshape(-1)
+    closer = inside & (depth < z[pixels])
+    if not closer.any():
+        return
+    np.minimum.at(z, pixels[closer], depth[closer])
+    # On equal depth, keep the first face in the original draw order.
+    winners = np.flatnonzero(closer & (depth == z[pixels]))
+    targets, first = np.unique(pixels[winners], return_index=True)
+    image.reshape(-1, 3)[targets] = colors[faces[winners[first]]]
+
+
+def _raster_triangle(
+    image: np.ndarray,
+    depth_buffer: np.ndarray,
+    triangle: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    color: np.ndarray,
+    texture: BakedTexture | None,
+    index: int,
+    shade: float,
+    perspective: bool,
+) -> None:
+    x0, y0 = lower
+    x1, y1 = upper
+    if x1 <= x0 or y1 <= y0:
+        return
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    inside, depth, weights = _coverage(triangle, xx, yy, perspective)
+    current = depth_buffer[y0:y1, x0:x1]
     update = inside & (depth < current)
     current[update] = depth[update]
-    region = image[y0 : y1 + 1, x0 : x1 + 1]
+    region = image[y0:y1, x0:x1]
     if texture is None:
         region[update] = color
     elif update.any():
-        weights = np.column_stack((wa[update], wb[update], wc[update]))
+        barycentric = np.column_stack([w[update] for w in weights])
         if perspective:
-            weights *= depth[update, None] / triangle[:, 2]
-        u, v = (weights @ texture.uv[index]).T
+            barycentric *= depth[update, None] / triangle[:, 2]
+        u, v = (barycentric @ texture.uv[index]).T
         h, w = texture.pixels.shape[:2]
         row = np.clip(((1 - v) * h).astype(int), 0, h - 1)
         col = np.clip((u * w).astype(int), 0, w - 1)

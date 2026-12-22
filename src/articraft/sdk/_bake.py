@@ -21,6 +21,29 @@ class BakedTexture:
     uv: np.ndarray  # (face, corner, uv), in the source triangle order
 
 
+def pixel_runs(sizes: np.ndarray) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Expand runs into their indices and offsets, keeping even a single large run bounded."""
+    if not len(sizes):
+        return
+    ends = np.cumsum(sizes)
+    starts = ends - sizes
+    for start in range(0, int(ends[-1]), 131072):
+        stop = min(start + 131072, ends[-1])
+        first = np.searchsorted(ends, start, side="right")
+        last = np.searchsorted(ends, stop, side="left") + 1
+        counts = np.minimum(ends[first:last], stop) - np.maximum(starts[first:last], start)
+        runs = np.repeat(np.arange(first, last), counts)
+        yield runs, np.arange(start, stop) - starts[runs]
+
+
+def pixel_batches(lower: np.ndarray, upper: np.ndarray) -> Iterator[tuple[np.ndarray, ...]]:
+    """Visit pixels in face order, splitting even a single large rectangle across batches."""
+    widths, heights = (upper - lower).T
+    for faces, offsets in pixel_runs(widths * heights):
+        row, col = np.divmod(offsets, widths[faces])
+        yield lower[faces, 1] + row, lower[faces, 0] + col, faces
+
+
 def _texels(uv: np.ndarray, size: int) -> Iterator[tuple[np.ndarray, ...]]:
     """Yield covered pixel centers with face indices and barycentric weights.
 
@@ -30,15 +53,7 @@ def _texels(uv: np.ndarray, size: int) -> Iterator[tuple[np.ndarray, ...]]:
     triangles = uv * (size, -size) + (0, size)
     lower = np.floor(triangles.min(axis=1)).astype(int).clip(0, size)
     upper = np.ceil(triangles.max(axis=1)).astype(int).clip(0, size)
-    widths, heights = (upper - lower).T
-    ends = np.cumsum(widths * heights)
-    starts = ends - widths * heights
-    for start in range(0, int(ends[-1]), 131072):
-        index = np.arange(start, min(start + 131072, ends[-1]))
-        faces = np.searchsorted(ends, index, side="right")
-        row, col = np.divmod(index - starts[faces], widths[faces])
-        x = lower[faces, 0] + col
-        y = lower[faces, 1] + row
+    for y, x, faces in pixel_batches(lower, upper):
         a, b, c = triangles[faces].transpose(1, 2, 0)
         dx, dy = x + 0.5 - a[0], y + 0.5 - a[1]
         bx, by = b - a
