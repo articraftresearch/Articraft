@@ -1491,6 +1491,41 @@ class ExtrudeWithHolesGeometry(MeshGeometry):
         super().__init__(vertices, faces)
 
 
+def _tessellate(
+    shape: Shape, tolerance: float, angular_tolerance: float | None = None
+) -> tuple[list[Vec3], list[Face]]:
+    from build123d.topology import Shape
+    from OCP.BRep import BRep_Tool  # pyright: ignore[reportAttributeAccessIssue]
+    from OCP.TopAbs import TopAbs_REVERSED  # pyright: ignore[reportAttributeAccessIssue]
+    from OCP.TopLoc import TopLoc_Location  # pyright: ignore[reportAttributeAccessIssue]
+
+    angles = () if angular_tolerance is None else (angular_tolerance,)
+    if getattr(shape.tessellate, "__func__", None) is not Shape.tessellate:
+        # A custom shape may supply its own triangulation.
+        points, faces = shape.tessellate(tolerance, *angles)
+        return [(v.X, v.Y, v.Z) for v in points], faces
+
+    shape.mesh(tolerance, *angles)
+    vertices: list[Vec3] = []
+    triangles: list[Face] = []
+    for face in shape.faces():
+        location = TopLoc_Location()
+        surface = BRep_Tool.Triangulation_s(face.wrapped, location)
+        transform = location.Transformation()
+        offset = len(vertices) - 1
+        vertices.extend(
+            surface.Node(i).Transformed(transform).Coord() for i in range(1, surface.NbNodes() + 1)
+        )
+        # Index the known triangle count to avoid iterator teardown on every CAD face.
+        reversed_face = face.wrapped.Orientation() == TopAbs_REVERSED
+        for i in range(1, surface.NbTriangles() + 1):
+            a, b, c = surface.Triangle(i).Get()
+            if reversed_face:
+                b, c = c, b
+            triangles.append((a + offset, b + offset, c + offset))
+    return vertices, triangles
+
+
 def build123d_to_mesh(
     shape: Shape, *, tolerance: float = 0.0001, angular_tolerance: float = 0.1
 ) -> MeshGeometry:
@@ -1513,10 +1548,10 @@ def build123d_to_mesh(
             raise ValidationError("build123d shape is not valid")
     except AttributeError:
         pass
-    vertices, faces = shape.tessellate(float(tolerance), float(angular_tolerance))
+    vertices, faces = _tessellate(shape, float(tolerance), float(angular_tolerance))
     if not vertices or not faces:
         raise ValidationError("build123d shape tessellated to an empty mesh")
-    points, triangles = _validated_mesh_arrays([(v.X, v.Y, v.Z) for v in vertices], faces)
+    points, triangles = _validated_mesh_arrays(vertices, faces)
     mesh = trimesh.Trimesh(vertices=points, faces=triangles, process=True, validate=True)
     return _from_created(mesh)
 
@@ -1527,10 +1562,10 @@ def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
     from build123d.topology import Shape
 
     if isinstance(geometry, Shape):
-        vertices, faces = geometry.tessellate(tolerance)
+        vertices, faces = _tessellate(geometry, tolerance)
         if not vertices or not faces:
             raise ValidationError("build123d shape produced an empty mesh")
-        raw_vertices = np.asarray([[v.X, v.Y, v.Z] for v in vertices], dtype=np.float64)
+        raw_vertices = np.asarray(vertices, dtype=np.float64)
         raw_faces = np.asarray(faces, dtype=np.int32)
         # A rounded CAD pole can have two corners at exactly the same point.
         a, b, c = raw_vertices[raw_faces.T]

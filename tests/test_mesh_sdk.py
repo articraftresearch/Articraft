@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 import pytest
 import trimesh
-from build123d import Box, Pos
+from build123d import Box, Cylinder, Pos, Rot
 
 from articraft.errors import ValidationError
 from articraft.sdk import (
@@ -30,7 +30,7 @@ from articraft.sdk import (
     WirePolylineGeometry,
     analyze_mesh_health,
 )
-from articraft.sdk._mesh.core import geometry_to_trimesh
+from articraft.sdk._mesh.core import _tessellate, geometry_to_trimesh
 from articraft.sdk.mesh import (
     LoftSection,
     SectionLoftSpec,
@@ -571,6 +571,16 @@ def test_build123d_conversion_keeps_shape_location() -> None:
     assert geometry.bounds[0] == pytest.approx((1.5, 2.0, 2.5))
     assert geometry.bounds[1] == pytest.approx((2.5, 4.0, 5.5))
     assert geometry.is_watertight
+
+
+def test_cad_face_order_winding_and_coordinates_match_build123d() -> None:
+    plate = Box(0.4, 0.2, 0.02) - Pos(0.1, 0, 0) * Cylinder(0.03, 0.04)
+    placed = Pos(1.1, 2.2, 3.3) * Rot(18, 24, 32) * plate
+    points, faces = _tessellate(placed, 0.001, 0.3)
+    expected, winding = placed.tessellate(0.001, 0.3)
+
+    assert points == [(v.X, v.Y, v.Z) for v in expected]
+    assert faces == winding
 
 
 def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
