@@ -264,8 +264,8 @@ def _render_frames(
     projected[:, 0] = projected[:, 0] * scale + offset[0]
     projected[:, 1] = -projected[:, 1] * scale + offset[1]
     images = []
-    for pose, vertices, screen in zip(poses, frames, projected.reshape(frames.shape), strict=True):
-        image = _shade(view, meshes, vertices, screen)
+    shaded = _shaded_frames(view, meshes, frames, projected.reshape(frames.shape))
+    for pose, vertices, image in zip(poses, frames, shaded, strict=True):
         draw = ImageDraw.Draw(image)
         if view.show_bounds:
             corners = _bounds_corners(vertices.min(axis=0), vertices.max(axis=0))
@@ -294,16 +294,45 @@ def _render_frames(
     return images
 
 
+def _shaded_frames(
+    view: ModelView,
+    meshes: list[_RenderMesh],
+    frames: np.ndarray,
+    screens: np.ndarray,
+) -> Iterator[Image.Image]:
+    """Draw stationary meshes once, only up to the first moving mesh to preserve depth ties."""
+    first = offset = 0
+    if len(frames) > 1:
+        for item in meshes:
+            end = offset + len(item.mesh.vertices)
+            if not np.all(frames[1:, offset:end] == frames[0, offset:end]):
+                break
+            if not np.all(screens[1:, offset:end] == screens[0, offset:end]):
+                break
+            first += 1
+            offset = end
+
+    base = np.empty((view.height, view.width, 3), dtype=np.uint8)
+    base[:] = view.background
+    depth = np.full((view.height, view.width), np.inf, dtype=np.float64)
+    if first:
+        _shade(view, meshes[:first], frames[0], screens[0], base, depth)
+    for i, (vertices, screen) in enumerate(zip(frames, screens, strict=True)):
+        last = i + 1 == len(frames)
+        pixels = base if last else base.copy()
+        z = depth if last else depth.copy()
+        _shade(view, meshes[first:], vertices[offset:], screen[offset:], pixels, z)
+        yield Image.fromarray(pixels, mode="RGB")
+
+
 def _shade(
     view: ModelView,
     meshes: list[_RenderMesh],
     vertices: np.ndarray,
     projected: np.ndarray,
-) -> Image.Image:
-    image_array = np.empty((view.height, view.width, 3), dtype=np.uint8)
-    image_array[:] = np.asarray(view.background, dtype=np.uint8)
-    depth_buffer = np.full((view.height, view.width), np.inf, dtype=np.float64)
-
+    image_array: np.ndarray,
+    depth_buffer: np.ndarray,
+) -> None:
     vertex_offset = 0
     light = _normalize((0.4, -0.5, 1.0), "light")
     for item in meshes:
@@ -330,8 +359,6 @@ def _shade(
             item,
             view.projection == "perspective",
         )
-
-    return Image.fromarray(image_array, mode="RGB")
 
 
 def _render_section(

@@ -298,10 +298,19 @@ def test_strip_shares_one_mesh_per_shape_and_keeps_poses_distinct(
         return convert(geometry, tolerance)
 
     monkeypatch.setattr(visual, "geometry_to_trimesh", record)
+    painted = []
+    raster = visual._raster_mesh
+
+    def observe(image, depth, triangles, shades, valid, item, perspective):
+        painted.append(item.part)
+        raster(image, depth, triangles, shades, valid, item, perspective)
+
+    monkeypatch.setattr(visual, "_raster_mesh", observe)
     view = ModelView.front(width=180, height=140, projection=projection)
     strip = MotionStripView("slide", positions=(0, 1, 0), view=view)
     output = render_view(_slider_model(), strip, tmp_path / "slide.png", mesh_tolerance=0.002)
     assert calls == [0.002, 0.002]
+    assert painted == ["base", "slider", "slider", "slider"]
     frame = np.asarray(Image.open(output))[26:]
     step = view.width + strip.gap
     np.testing.assert_array_equal(frame[:, : view.width], frame[:, 2 * step :])
