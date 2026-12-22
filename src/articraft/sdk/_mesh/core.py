@@ -1621,9 +1621,16 @@ def build123d_to_mesh(
 def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
     """Convert either supported SDK geometry type to the shared mesh representation."""
 
-    from build123d.topology import Shape
+    if isinstance(geometry, MeshGeometry):
+        mesh = geometry.to_trimesh()
+        if geometry._clean_at == trimesh.constants.tol.merge:
+            return mesh
+    else:
+        from build123d.topology import Shape
 
-    if isinstance(geometry, Shape):
+        if not isinstance(geometry, Shape):
+            raise ValidationError("geometry must be a build123d Shape or MeshGeometry")
+
         vertices, faces = _tessellate(geometry, tolerance)
         if not vertices or not faces:
             raise ValidationError("build123d shape produced an empty mesh")
@@ -1633,12 +1640,6 @@ def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
         a, b, c = raw_vertices[raw_faces.T]
         collapsed = (a == b).all(1) | (b == c).all(1) | (a == c).all(1)
         mesh = trimesh.Trimesh(vertices=raw_vertices, faces=raw_faces[~collapsed], process=False)
-    elif isinstance(geometry, MeshGeometry):
-        mesh = geometry.to_trimesh()
-        if geometry._clean_at == trimesh.constants.tol.merge:
-            return mesh
-    else:
-        raise ValidationError("geometry must be a build123d Shape or MeshGeometry")
     mesh.merge_vertices()
     mesh.remove_unreferenced_vertices()
     if mesh.vertices.size == 0 or mesh.faces.size == 0:

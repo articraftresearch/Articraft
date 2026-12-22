@@ -12,6 +12,7 @@ import igl
 import numpy as np
 import trimesh
 
+from articraft.sdk import bodies
 from articraft.sdk._collision import (
     Bounds,
     CollisionQuery,
@@ -22,7 +23,7 @@ from articraft.sdk._collision import (
     _collision_rank,
     _pair_key,
 )
-from articraft.sdk._mesh.core import geometry_to_trimesh
+from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk._mesh.health import MeshHealthIssue, analyze_mesh_health
 from articraft.sdk._overlap import (
     DEFAULT_OVERLAP_TOLERANCE,
@@ -41,7 +42,7 @@ from articraft.sdk.assembly import (
     RigidBodyAssembly,
     _frame_matrix,
 )
-from articraft.sdk.bodies import Geometry, RigidBody, RigidBodyRef
+from articraft.sdk.bodies import RigidBody, RigidBodyRef
 from articraft.sdk.errors import FailureKind, LoopClosureError, ValidationError
 from articraft.sdk.frames import BodyFrame
 from articraft.sdk.mass import ResolvedMass, resolve_mass
@@ -1216,9 +1217,11 @@ class TestContext:
 
     def _baseline_cad(self) -> dict[tuple[str, str], trimesh.Trimesh]:
         """Keep the native CAD meshes measured after authored tests for this compile only."""
-        from build123d.topology import Shape
-
         for part, name, geometry in self._selected_geometries(None, None):
+            if isinstance(geometry, MeshGeometry):
+                continue
+            from build123d.topology import Shape
+
             if (
                 isinstance(geometry, Shape)
                 and getattr(geometry.tessellate, "__func__", None) is Shape.tessellate
@@ -1636,7 +1639,7 @@ class TestContext:
         self,
         part: RigidBodyRef | None,
         shape: str | None,
-    ) -> list[tuple[str, str, Geometry]]:
+    ) -> list[tuple[str, str, bodies.Geometry]]:
         if part is None:
             if shape is not None:
                 raise ValidationError("shape requires a part selector")

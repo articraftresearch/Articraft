@@ -29,7 +29,7 @@ from pxr import (  # pyright: ignore[reportAttributeAccessIssue]
     Vt,
 )
 
-from articraft.sdk import ambientcg
+from articraft.sdk import ambientcg, bodies
 from articraft.sdk._bake import bake_texture
 from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk.assembly import (
@@ -40,7 +40,7 @@ from articraft.sdk.assembly import (
     ResolvedRigidBodyAssembly,
     RigidBodyAssembly,
 )
-from articraft.sdk.bodies import Geometry, RigidBody
+from articraft.sdk.bodies import RigidBody
 from articraft.sdk.mass import ResolvedMass, resolve_mass
 from articraft.sdk.materials import Material, is_library_material
 from articraft.sdk.physics import BodyState, PhysicsScene
@@ -920,7 +920,7 @@ def _write_mesh(
     return mesh
 
 
-def _normal_crease_angle(geometry: Geometry) -> float:
+def _normal_crease_angle(geometry: bodies.Geometry) -> float:
     if isinstance(geometry, MeshGeometry) and geometry.normal_crease_angle is not None:
         return geometry.normal_crease_angle
     return math.radians(45.0)

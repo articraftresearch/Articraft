@@ -3,20 +3,31 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
-from build123d.topology import Shape
-
+import articraft.sdk as sdk
 from articraft.sdk._mesh.core import MeshGeometry
 from articraft.sdk._values import _as_identifier, _as_name
 from articraft.sdk.errors import ValidationError
-from articraft.sdk.frames import BodyFrame, FrameSource, _as_joint_frame
+from articraft.sdk.frames import BodyFrame, _as_joint_frame
 from articraft.sdk.mass import MassProperties
 from articraft.sdk.materials import Color, Material, _as_color, _as_material
 from articraft.sdk.physics import BodyState
 from articraft.sdk.textures import TextureLayer, UVMap
 
-Geometry: TypeAlias = Shape | MeshGeometry
+if TYPE_CHECKING:
+    from build123d.topology import Shape
+
+    Geometry: TypeAlias = Shape | MeshGeometry
+
+
+def __getattr__(name: str) -> object:
+    if name == "Geometry":
+        from build123d.topology import Shape
+
+        return Shape | MeshGeometry
+    raise AttributeError(name)
+
 
 __all__ = ["Geometry", "RigidBody", "RigidBodyRef"]
 
@@ -24,7 +35,7 @@ __all__ = ["Geometry", "RigidBody", "RigidBodyRef"]
 @dataclass(frozen=True, slots=True)
 class _ShapeData:
     name: str
-    geometry: Geometry
+    geometry: sdk.bodies.Geometry
     material: Material | None
     coating: Material | None
     tint: Color | None
@@ -72,13 +83,13 @@ class RigidBody:
 
     def add(
         self,
-        shape: Geometry,
+        shape: sdk.bodies.Geometry,
         *,
         name: str,
         material: Material | None = None,
         coating: Material | None = None,
         color: Sequence[float] | None = None,
-    ) -> Geometry:
+    ) -> sdk.bodies.Geometry:
         """Add named geometry in this rigid body's local frame."""
 
         shape_name = _as_name(name, field_name=f"shape name on rigid body {self.name!r}")
@@ -152,12 +163,12 @@ class RigidBody:
         return f"RigidBody({self.name!r}, shapes={list(self._shapes)!r})"
 
     @property
-    def shapes(self) -> dict[str, Geometry]:
+    def shapes(self) -> dict[str, sdk.bodies.Geometry]:
         """The named shapes on this body, in the order they were added."""
 
         return {name: entry.geometry for name, entry in self._shapes.items()}
 
-    def shape(self, name: str) -> Geometry:
+    def shape(self, name: str) -> sdk.bodies.Geometry:
         shape_name = _as_name(name, field_name="shape name")
         entry = self._shapes.get(shape_name)
         if entry is None:
@@ -167,7 +178,7 @@ class RigidBody:
             )
         return entry.geometry
 
-    def at(self, source: FrameSource = None) -> BodyFrame:
+    def at(self, source: sdk.frames.FrameSource = None) -> BodyFrame:
         """Bind a local point or build123d geometric feature to this body."""
 
         return BodyFrame(self, _as_joint_frame(source))
@@ -200,14 +211,6 @@ RigidBodyRef: TypeAlias = str | RigidBody
 
 
 def _validate_geometry(shape: object, *, context: str) -> None:
-    if isinstance(shape, Shape):
-        is_null = shape.is_null
-        if is_null() if callable(is_null) else is_null:
-            raise ValidationError(f"{context} must be non-empty")
-        is_valid = shape.is_valid
-        if not (is_valid() if callable(is_valid) else is_valid):
-            raise ValidationError(f"{context} must be a valid build123d Shape")
-        return
     if isinstance(shape, MeshGeometry):
         try:
             shape.validate()
@@ -215,5 +218,16 @@ def _validate_geometry(shape: object, *, context: str) -> None:
             raise ValidationError(f"{context} is not valid mesh geometry: {exc}") from exc
         if not shape.vertices or not shape.faces:
             raise ValidationError(f"{context} must be non-empty")
+        return
+
+    from build123d.topology import Shape
+
+    if isinstance(shape, Shape):
+        is_null = shape.is_null
+        if is_null() if callable(is_null) else is_null:
+            raise ValidationError(f"{context} must be non-empty")
+        is_valid = shape.is_valid
+        if not (is_valid() if callable(is_valid) else is_valid):
+            raise ValidationError(f"{context} must be a valid build123d Shape")
         return
     raise ValidationError(f"{context} must be a build123d Shape or MeshGeometry")

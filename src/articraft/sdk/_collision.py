@@ -13,6 +13,7 @@ import trimesh
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
+from articraft.sdk import bodies
 from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
 from articraft.sdk._overlap import (
     Bounds,
@@ -28,7 +29,6 @@ from articraft.sdk._overlap import (
     _points_bounds,
 )
 from articraft.sdk.assembly import PhysicsState, RigidBodyAssembly
-from articraft.sdk.bodies import Geometry
 from articraft.sdk.errors import ValidationError
 
 Mat4: TypeAlias = np.ndarray
@@ -319,7 +319,7 @@ class MeshCollisionKernel:
         self,
         part_name: str,
         shape_name: str,
-        geometry: Geometry,
+        geometry: bodies.Geometry,
         transform: Mat4,
     ) -> _CollisionEntry:
         local_mesh = self._local_mesh(geometry)
@@ -335,7 +335,7 @@ class MeshCollisionKernel:
             world_mesh=world_mesh,
         )
 
-    def _local_mesh(self, geometry: Geometry) -> _LocalMesh:
+    def _local_mesh(self, geometry: bodies.Geometry) -> _LocalMesh:
         cache_key = _geometry_cache_key(geometry, self.mesh_tolerance)
         cached = self._mesh_cache.get(cache_key)
         if cached is not None:
@@ -489,7 +489,7 @@ def _meshes_have_overlapping_bounds(a: trimesh.Trimesh, b: trimesh.Trimesh) -> b
     return bool(np.all(overlap > 0.0))
 
 
-def _geometry_cache_key(geometry: Geometry, tolerance: float) -> tuple[object, ...]:
+def _geometry_cache_key(geometry: bodies.Geometry, tolerance: float) -> tuple[object, ...]:
     if isinstance(geometry, MeshGeometry):
         return ("mesh", *geometry._cache_token, tolerance)
     return ("build123d", id(geometry), hash(geometry), tolerance)
