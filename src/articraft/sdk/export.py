@@ -86,6 +86,25 @@ class AssemblyExportResult:
 
 
 @dataclass
+class _SourceGeometry:
+    """Keep only the source counts and world bounds for the independent USDZ audit."""
+
+    tolerance: float
+    triangles: dict[tuple[str, str], int] = field(default_factory=dict)
+    bounds: list[np.ndarray] = field(default_factory=list)
+
+    def meshes(self, part: RigidBody, transform: np.ndarray) -> dict[str, trimesh.Trimesh]:
+        meshes = {}
+        for shape in part._iter_shapes():
+            mesh = geometry_to_trimesh(shape.geometry, self.tolerance)
+            meshes[shape.name] = mesh
+            self.triangles[part.name, shape.name] = len(mesh.faces)
+            points = trimesh.transformations.transform_points(mesh.vertices, transform)
+            self.bounds.append(np.asarray(_point_bounds(points)))
+        return meshes
+
+
+@dataclass
 class _TextureResolver:
     resolved: dict[Material, ambientcg.TextureSet | None] = field(default_factory=dict)
     errors: dict[Material, str] = field(default_factory=dict)
@@ -133,14 +152,15 @@ def _export_assembly(
     manifest = root / "model.json"
     manifest_temp = manifest.with_name(f".{manifest.name}.tmp")
     try:
+        source = _SourceGeometry(mesh_tolerance)
         texture_report, masses = _write_assembly_usdz(
             resolved,
             usdz,
-            mesh_tolerance,
+            source,
             checked_masses,
             textured=textured,
         )
-        audit = _audit_assembly_usdz(resolved, usdz, mesh_tolerance)
+        audit = _audit_assembly_usdz(resolved, usdz, source)
         payload = _assembly_to_payload(resolved, masses) | {
             "files": {"usdz": usdz.relative_to(root).as_posix()}
         }
@@ -196,12 +216,12 @@ def _write_body_state(rigid_body, state: BodyState) -> None:
 def _write_assembly_usdz(
     resolved: ResolvedRigidBodyAssembly,
     path: Path,
-    mesh_tolerance: float,
+    source: _SourceGeometry,
     checked_masses: Mapping[str, ResolvedMass],
     *,
     textured: bool = False,
 ) -> tuple[TextureExportReport, dict[str, dict[str, object]]]:
-    if mesh_tolerance <= 0.0 or not math.isfinite(mesh_tolerance):
+    if source.tolerance <= 0.0 or not math.isfinite(source.tolerance):
         raise ValueError("mesh_tolerance must be a positive finite number")
 
     with tempfile.TemporaryDirectory(prefix="mini-articraft-usd-") as temp_dir:
@@ -232,7 +252,7 @@ def _write_assembly_usdz(
             f"{assembly_path}/rigid_bodies",
             resolved.rigid_bodies,
             transforms,
-            mesh_tolerance,
+            source,
             checked_masses,
             textured=textured,
             asset_dir=Path(temp_dir),
@@ -265,7 +285,7 @@ def _write_body_geometry(
     scope_path: str,
     bodies,
     transforms: dict[str, np.ndarray],
-    mesh_tolerance: float,
+    source: _SourceGeometry,
     checked_masses: Mapping[str, ResolvedMass],
     *,
     textured: bool = False,
@@ -298,7 +318,8 @@ def _write_body_geometry(
         part_prim = UsdGeom.Xform.Define(stage, part_path).GetPrim()
         _attrs(part_prim, {"name": part.name})
         _write_body_state(UsdPhysics.RigidBodyAPI.Apply(part_prim), part.body_state)
-        resolved_mass = checked_masses.get(part.name) or _resolve_part_mass(part, mesh_tolerance)
+        meshes = source.meshes(part, transforms[part.name])
+        resolved_mass = checked_masses.get(part.name) or _resolve_part_mass(part, meshes)
         if resolved_mass is not None:
             _write_mass(part_prim, resolved_mass)
             masses[part.name] = _mass_entry(part, resolved_mass)
@@ -314,6 +335,7 @@ def _write_body_geometry(
         if textured or any(shape.textures for shape in shape_entries):
             UsdGeom.Scope.Define(stage, materials_path)
         for shape in shape_entries:
+            trimesh_obj = meshes[shape.name]
             safe_shape = safe_shape_names[shape.name]
             mesh_path = f"{shapes_path}/{safe_shape}"
             material_path = f"{materials_path}/{safe_shape}"
@@ -333,7 +355,7 @@ def _write_body_geometry(
                     selection,
                     display,
                     asset_dir,
-                    mesh_tolerance,
+                    trimesh_obj,
                 )
                 _write_physics_material(
                     stage,
@@ -345,7 +367,6 @@ def _write_body_geometry(
                 textured_shapes += 1
                 continue
 
-            trimesh_obj = geometry_to_trimesh(shape.geometry, mesh_tolerance)
             normals, normal_interpolation = _normal_data(
                 trimesh_obj,
                 _normal_crease_angle(shape.geometry),
@@ -409,9 +430,8 @@ def _write_textured_shape(
     texture_set,
     material: Material,
     asset_dir: Path,
-    mesh_tolerance: float,
+    trimesh_obj: trimesh.Trimesh,
 ) -> None:
-    trimesh_obj = geometry_to_trimesh(shape.geometry, mesh_tolerance)
     points, faces, uvs, normals = _unwrap_mesh(
         trimesh_obj,
         _normal_crease_angle(shape.geometry),
@@ -615,17 +635,14 @@ def _material_attrs(material: Material) -> dict[str, object]:
     return values
 
 
-def _resolve_part_mass(part, mesh_tolerance: float) -> ResolvedMass | None:
+def _resolve_part_mass(part: RigidBody, meshes: dict[str, trimesh.Trimesh]) -> ResolvedMass | None:
     """Measure the part's mass once, for both the USD prim and the manifest."""
 
     shapes_have_material = all(shape.material is not None for shape in part._iter_shapes())
     if part.mass_properties is None and not shapes_have_material:
         # Nothing to weigh with: mass stays absent rather than invented.
         return None
-    shapes = [
-        (geometry_to_trimesh(shape.geometry, mesh_tolerance), shape.material)
-        for shape in part._iter_shapes()
-    ]
+    shapes = [(meshes[shape.name], shape.material) for shape in part._iter_shapes()]
     return resolve_mass(part.mass_properties, shapes, part_name=part.name)
 
 
@@ -1115,7 +1132,7 @@ def _validate_usdz(path: Path) -> None:
 def _audit_assembly_usdz(
     resolved: ResolvedRigidBodyAssembly,
     path: Path,
-    mesh_tolerance: float,
+    source: _SourceGeometry,
 ) -> AssemblyExportAudit:
     stage = Usd.Stage.Open(str(path))
     if stage is None:
@@ -1135,20 +1152,10 @@ def _audit_assembly_usdz(
     body_prims: dict[str, Usd.Prim] = {}
     joint_prims: dict[str, Usd.Prim] = {}
     found_shapes: set[tuple[str, str]] = set()
-    source_meshes: dict[tuple[str, str], trimesh.Trimesh] = {}
-    source_points: list[np.ndarray] = []
-    exported_points: list[np.ndarray] = []
+    exported_bounds: list[np.ndarray] = []
     triangle_count = 0
     normal_meshes = 0
     material_bindings = 0
-    transforms = resolved.world_transforms()
-    for body in resolved.rigid_bodies:
-        for shape in body._iter_shapes():
-            mesh = geometry_to_trimesh(shape.geometry, mesh_tolerance).copy()
-            mesh.apply_transform(transforms[body.name])
-            source_meshes[(body.name, shape.name)] = mesh
-            source_points.append(np.asarray(mesh.vertices, dtype=np.float64))
-
     cache = UsdGeom.XformCache(  # pyright: ignore[reportAttributeAccessIssue]
         Usd.TimeCode.Default()  # pyright: ignore[reportAttributeAccessIssue]
     )
@@ -1177,7 +1184,8 @@ def _audit_assembly_usdz(
         # Gf matrices act on row vectors, so points transform as p @ M.
         matrix = np.asarray(cache.GetLocalToWorldTransform(prim), dtype=np.float64)
         local_points = np.asarray(points, dtype=np.float64)
-        exported_points.append(local_points @ matrix[:3, :3] + matrix[3, :3])
+        world = local_points @ matrix[:3, :3] + matrix[3, :3]
+        exported_bounds.append(np.asarray(_point_bounds(world)))
         normals = mesh.GetNormalsAttr().Get()
         if normals is None or len(normals) == 0:
             raise RuntimeError(f"USDZ audit found a mesh without normals at {prim.GetPath()}")
@@ -1186,10 +1194,10 @@ def _audit_assembly_usdz(
             raise RuntimeError(f"USDZ audit found non-right-handed winding at {prim.GetPath()}")
         if UsdShade.MaterialBindingAPI(prim).GetDirectBindingRel("").GetTargets():
             material_bindings += 1
-        source = source_meshes.get(selector)
-        if source is None:
+        count = source.triangles.get(selector)
+        if count is None:
             raise RuntimeError(f"USDZ audit found an unexpected mesh {selector!r}")
-        if len(source.faces) != len(faces) // 3:
+        if count != len(faces) // 3:
             raise RuntimeError(f"USDZ audit triangle mismatch for {selector!r}")
 
     if set(body_prims) != expected_bodies:
@@ -1260,9 +1268,9 @@ def _audit_assembly_usdz(
             f"USDZ audit material binding mismatch: "
             f"expected={expected_materials} found={material_bindings}"
         )
-    source_bounds = _point_bounds(np.concatenate(source_points, axis=0))
-    package_bounds = _point_bounds(np.concatenate(exported_points, axis=0))
-    tolerance = max(mesh_tolerance * 2.0, 1e-6)
+    source_bounds = _point_bounds(np.concatenate(source.bounds, axis=0))
+    package_bounds = _point_bounds(np.concatenate(exported_bounds, axis=0))
+    tolerance = max(source.tolerance * 2.0, 1e-6)
     if not np.allclose(source_bounds, package_bounds, rtol=1e-6, atol=tolerance):
         raise RuntimeError(
             f"USDZ audit bounds mismatch: source={source_bounds!r} package={package_bounds!r}"

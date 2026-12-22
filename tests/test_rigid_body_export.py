@@ -238,3 +238,50 @@ def test_a_coupling_is_exported_on_the_follower_dof(tmp_path: Path) -> None:
             {"axis": "transX", "limits": None, "follows": {"dof": "turn.rotZ", "ratio": 0.01}}
         ],
     }
+
+
+def test_convert_each_shape_once_per_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from articraft.sdk import Material, export
+
+    original = export.geometry_to_trimesh
+    converted = []
+
+    def track(shape, tolerance):
+        converted.append((id(shape), tolerance))
+        return original(shape, tolerance)
+
+    monkeypatch.setattr(export, "geometry_to_trimesh", track)
+    model = RigidBodyAssembly("block")
+    box = Box(0.1, 0.2, 0.3)
+    model.rigid_body("case").add(box, name="base", material=Material.ALUMINUM)
+    for tolerance in (0.001, 0.002):
+        result = export_assembly(model, tmp_path, mesh_tolerance=tolerance)
+        assert result.audit.triangle_count == 12
+        assert converted == [(id(box), tolerance)]
+        converted.clear()
+
+
+@pytest.mark.parametrize("damage", ["bounds", "triangle"])
+def test_audit_compares_with_geometry_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    from articraft.sdk import export
+
+    model = RigidBodyAssembly("block")
+    body(model, "case")
+    write = export._write_mesh
+
+    def corrupt(stage, path, vertices, faces, normals, interpolation):
+        if damage == "bounds":
+            vertices = vertices + 1
+        else:
+            faces = faces[:-1]
+        return write(stage, path, vertices, faces, normals, interpolation)
+
+    monkeypatch.setattr(export, "_write_mesh", corrupt)
+    with pytest.raises(RuntimeError, match=f"USDZ audit {damage} mismatch"):
+        export_assembly(model, tmp_path)
+    assert not (tmp_path / "model.json").exists()
+    assert not list((tmp_path / "usdz").glob("*.usdz"))

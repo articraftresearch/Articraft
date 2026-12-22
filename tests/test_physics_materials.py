@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -117,8 +118,6 @@ def test_exported_stage_passes_openusd_physics_validation(tmp_path: Path) -> Non
 
 def test_a_coating_moves_friction_to_the_surface_without_moving_mass(tmp_path: Path) -> None:
     """A rubber grip on a steel bar is heavy like steel and grippy like rubber."""
-    from articraft.sdk.export import _resolve_part_mass
-
     model = RigidBodyAssembly("gripped")
     part = model.rigid_body("bar")
     part.add(
@@ -128,12 +127,9 @@ def test_a_coating_moves_friction_to_the_surface_without_moving_mass(tmp_path: P
         coating=Material.RUBBER,
     )
 
-    resolved = _resolve_part_mass(part, 0.0005)
-    assert resolved is not None
-    # Mass stays with the material underneath.
-    assert resolved.mass == pytest.approx(0.02 * 0.02 * 0.30 * Material.STEEL.density)
-
     result = export_assembly(model, tmp_path)
+    mass = json.loads(result.manifest.read_text())["rigid_bodies"][0]["mass"]
+    assert mass["kilograms"] == pytest.approx(0.02 * 0.02 * 0.30 * Material.STEEL.density)
     stage, meshes = _open(str(result.usdz))
     physics = _MaterialAPI(_bound_physics_material(stage, meshes["bar"]))
 

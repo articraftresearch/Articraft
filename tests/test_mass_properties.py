@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from articraft.sdk import (
     TestContext,
 )
 from articraft.sdk.errors import ValidationError
-from articraft.sdk.export import _resolve_part_mass, export_assembly
+from articraft.sdk.export import export_assembly
 from articraft.sdk.mass import resolve_mass
 
 
@@ -253,7 +254,7 @@ def test_physics_lane_blocks_a_compile_when_a_part_has_no_mass(tmp_path: Path) -
     assert statuses[True] == "error"
 
 
-def test_one_part_may_be_made_of_several_materials() -> None:
+def test_one_part_may_be_made_of_several_materials(tmp_path: Path) -> None:
     """The whole point of material living on the shape rather than the part."""
     model = RigidBodyAssembly("mixed")
     part = model.rigid_body("body")
@@ -268,22 +269,21 @@ def test_one_part_may_be_made_of_several_materials() -> None:
         material=Material.HARDWOOD,
     )
 
-    resolved = _resolve_part_mass(part, 0.0005)
-    assert resolved is not None
+    result = export_assembly(model, tmp_path)
+    mass = json.loads(result.manifest.read_text())["rigid_bodies"][0]["mass"]
 
     litre = 0.1**3
-    assert resolved.mass == pytest.approx(litre * 7850.0 + litre * 700.0)
+    assert mass["kilograms"] == pytest.approx(litre * 7850.0 + litre * 700.0)
     # The center of mass is pulled toward the steel, not sat between the blocks.
-    expected_x = (litre * 7850.0 * -0.2 + litre * 700.0 * 0.2) / resolved.mass
-    assert resolved.center_of_mass[0] == pytest.approx(expected_x, abs=1e-4)
+    expected_x = (litre * 7850.0 * -0.2 + litre * 700.0 * 0.2) / mass["kilograms"]
+    assert mass["center_of_mass"][0] == pytest.approx(expected_x, abs=1e-4)
 
 
-def test_an_explicit_mass_overrides_the_materials() -> None:
+def test_an_explicit_mass_overrides_the_materials(tmp_path: Path) -> None:
     model = RigidBodyAssembly("stand_in")
     part = model.rigid_body("motor", mass_properties=MassProperties(mass=0.85))
     part.add(CylinderGeometry(0.03, 0.05), name="can", material=Material.STEEL)
 
-    resolved = _resolve_part_mass(part, 0.0005)
-
-    assert resolved is not None
-    assert resolved.mass == pytest.approx(0.85)
+    result = export_assembly(model, tmp_path)
+    mass = json.loads(result.manifest.read_text())["rigid_bodies"][0]["mass"]
+    assert mass["kilograms"] == pytest.approx(0.85)
