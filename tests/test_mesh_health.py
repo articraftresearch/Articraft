@@ -177,3 +177,23 @@ def test_cad_cleanup_keeps_near_coincident_corners_and_rejects_an_empty_solid(
     points[2] = points[0]
     with pytest.raises(ValidationError, match="empty mesh"):
         geometry_to_trimesh(shape, 0.001)
+
+
+def test_shared_edge_connects_every_incident_face_but_a_shared_vertex_does_not() -> None:
+    geometry = MeshGeometry(
+        vertices=[
+            (0, 0, 0),
+            (1, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (0, -1, 0),
+            (-1, 0, 0),
+            (0, 0, -1),
+        ],
+        faces=[(0, 1, 2), (0, 5, 6), (3, 0, 1), (0, 4, 1)],
+    )
+    report = analyze_mesh_health(geometry)
+    assert report.component_count == 2
+    counts = {finding.issue: finding.count for finding in report.findings}
+    assert counts[MeshHealthIssue.NONMANIFOLD_EDGES] == 1
+    assert counts[MeshHealthIssue.BOUNDARY_EDGES] == 9

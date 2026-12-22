@@ -128,7 +128,7 @@ def analyze_mesh_health(
     duplicate_faces = _duplicate_face_mask(valid_faces)
     unique_faces = valid_faces[~duplicate_faces]
     topology = _topology(unique_faces)
-    component_ids = _face_components(len(unique_faces), topology.edge_face_indices)
+    component_ids = topology.component_ids
     component_count = int(component_ids.max()) + 1 if len(component_ids) else 0
     component_volumes = np.asarray(
         [
@@ -290,7 +290,7 @@ class _Topology:
     edges: np.ndarray
     edge_counts: np.ndarray
     edge_direction_sums: np.ndarray
-    edge_face_indices: np.ndarray
+    component_ids: np.ndarray
 
 
 def _as_raw_mesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
@@ -301,83 +301,63 @@ def _as_raw_mesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
     return geometry_to_trimesh(geometry, tolerance)
 
 
+def _row_groups(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Stable lexicographic order and starts of equal rows, preserving the first occurrence."""
+    order = np.lexsort(rows.T[::-1])
+    ordered = rows[order]
+    first = np.ones(len(rows), dtype=bool)
+    first[1:] = np.any(ordered[1:] != ordered[:-1], axis=1)
+    return order, first
+
+
 def _canonical_vertices(
     vertices: np.ndarray,
     tolerance: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     origin = vertices.min(axis=0)
     quantized = np.rint((vertices - origin) / tolerance).astype(np.int64)
-    _, unique_indices, inverse = np.unique(
-        quantized,
-        axis=0,
-        return_index=True,
-        return_inverse=True,
-    )
-    return vertices[unique_indices], inverse
+    order, first = _row_groups(quantized)
+    inverse = np.empty_like(order)
+    inverse[order] = np.cumsum(first) - 1
+    return vertices[order[first]], inverse
 
 
 def _duplicate_face_mask(faces: np.ndarray) -> np.ndarray:
-    if not len(faces):
-        return np.zeros(0, dtype=bool)
-    canonical = np.sort(faces, axis=1)
-    _, first_indices = np.unique(canonical, axis=0, return_index=True)
-    duplicate = np.ones(len(faces), dtype=bool)
-    duplicate[first_indices] = False
+    order, first = _row_groups(np.sort(faces, axis=1))
+    duplicate = np.empty(len(faces), dtype=bool)
+    duplicate[order] = ~first
     return duplicate
 
 
 def _topology(faces: np.ndarray) -> _Topology:
     if not len(faces):
-        empty_edges = np.empty((0, 2), dtype=np.int64)
         return _Topology(
-            edges=empty_edges,
+            edges=np.empty((0, 2), dtype=np.int64),
             edge_counts=np.empty(0, dtype=np.int64),
             edge_direction_sums=np.empty(0, dtype=np.int64),
-            edge_face_indices=np.empty((0, 2), dtype=np.int64),
+            component_ids=np.empty(0, dtype=np.int64),
         )
-    directed = np.concatenate(
-        [
-            faces[:, [0, 1]],
-            faces[:, [1, 2]],
-            faces[:, [2, 0]],
-        ]
-    )
-    face_indices = np.tile(np.arange(len(faces)), 3)
-    undirected = np.sort(directed, axis=1)
-    edges, inverse, counts = np.unique(
-        undirected,
-        axis=0,
-        return_inverse=True,
-        return_counts=True,
-    )
-    direction = np.where(directed[:, 0] == undirected[:, 0], 1, -1)
-    direction_sums = np.bincount(inverse, weights=direction, minlength=len(edges)).astype(np.int64)
-    edge_face_indices = np.column_stack([inverse, face_indices])
+    # Three blocks of edges preserve the face order for each side.
+    start = faces.T.ravel()
+    end = np.roll(start, -len(faces))
+    edges = np.column_stack((np.minimum(start, end), np.maximum(start, end)))
+    order, first = _row_groups(edges)
+    offsets = np.flatnonzero(first)
+    directions = np.where(start <= end, 1, -1)
     return _Topology(
-        edges=edges,
-        edge_counts=counts,
-        edge_direction_sums=direction_sums,
-        edge_face_indices=edge_face_indices,
+        edges=edges[order[offsets]],
+        edge_counts=np.diff(np.append(offsets, len(order))),
+        edge_direction_sums=np.add.reduceat(directions[order], offsets),
+        component_ids=_face_components(len(faces), order % len(faces), ~first[1:]),
     )
 
 
-def _face_components(face_count: int, edge_face_indices: np.ndarray) -> np.ndarray:
-    """Label each face with its connected component, joining faces across shared edges.
-
-    Sorting by edge id makes rows of one edge adjacent, so linking each row to
-    the next row of the same edge chains every face on that edge together --
-    including all faces of a non-manifold edge -- without visiting Python-level
-    edges one by one.
-    """
-
-    if face_count == 0:
-        return np.empty(0, dtype=np.int64)
-    ordered = edge_face_indices[np.argsort(edge_face_indices[:, 0], kind="stable")]
-    same_edge = ordered[:-1, 0] == ordered[1:, 0]
+def _face_components(face_count: int, faces: np.ndarray, same_edge: np.ndarray) -> np.ndarray:
+    """Link adjacent faces along each sorted edge, including non-manifold edges."""
     graph = sparse.coo_matrix(
         (
             np.ones(int(np.count_nonzero(same_edge))),
-            (ordered[:-1, 1][same_edge], ordered[1:, 1][same_edge]),
+            (faces[:-1][same_edge], faces[1:][same_edge]),
         ),
         shape=(face_count, face_count),
     )
