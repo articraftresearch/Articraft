@@ -150,12 +150,30 @@ def test_closest_shapes_use_the_pose_and_keep_collision_contacts() -> None:
     add_box(b, "handle", x=2.0)
     add_box(b, "panel", x=7.0)
     model.joint("move", a.at(), b.at(), dofs=(JointDOF(JointAxis.TRANS_X),))
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    with patch.object(_collision, "_mesh_to_bvh", wraps=_collision._mesh_to_bvh) as build:
+        assert not kernel.collision_between("a", "b", {}).collided
+        assert build.call_count == 0
+        hit = kernel.collision_between("a", "b", {"move": -6.5})
+        assert hit.collided and hit.contacts and hit.shape_b == "panel"
+        assert build.call_count == 2
     ctx = TestContext(model)
     assert ctx.distance_between(a, b).shape_b == "handle"
     with ctx.pose({"move": -6.5}):
         nearest = ctx.distance_between(a, b)
         assert nearest.shape_b == "panel"
         assert nearest.collided and nearest.contacts
+
+
+def test_tiny_rotation_can_close_a_gap_far_from_the_pivot() -> None:
+    model = RigidBodyAssembly("sweep")
+    a, b = model.rigid_body("a"), model.rigid_body("b")
+    a.add(BoxGeometry((1, 1, 1)).translate(300, 1.000002, 0), name="stop")
+    b.add(BoxGeometry((1, 1, 1)).translate(300, 0, 0), name="moving")
+    model.joint("turn", a.at(), b.at(), dofs=(JointDOF(JointAxis.ROT_Z),))
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    assert not kernel.collision_between("a", "b", {}).collided
+    assert kernel.collision_between("a", "b", {"turn": 9e-9}).collided
 
 
 def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
