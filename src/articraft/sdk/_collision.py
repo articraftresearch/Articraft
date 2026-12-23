@@ -168,6 +168,7 @@ class MeshCollisionKernel:
         collisions = [
             result
             for entry_a, entry_b in pairs
+            if not _farther(entry_a.bounds, entry_b.bounds, 0.0)
             if (result := _collide_entries(entry_a, entry_b, max_contacts=max_contacts)).collided
         ]
         if collisions:
@@ -427,9 +428,9 @@ def _nearest(
 
 
 def _farther(a: Bounds, b: Bounds, distance: float) -> bool:
-    # Leave room for transform roundoff between the world mesh and FCL.
+    # Trimesh can round a tiny rotation to identity. Its error depends on all axes.
+    margin = 1e-6 * max(1.0, -min(a[0]), -min(b[0]), *a[1], *b[1])
     for low_a, high_a, low_b, high_b in zip(*a, *b, strict=True):
-        margin = 1e-6 * max(1.0, abs(low_a), abs(high_a), abs(low_b), abs(high_b))
         if max(low_a - high_b, low_b - high_a) > distance + margin:
             return True
     return False
