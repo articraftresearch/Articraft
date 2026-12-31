@@ -898,6 +898,29 @@ def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> Non
     )
 
 
+def test_touching_caps_join_transitively_but_a_gap_keeps_its_nearest_surface() -> None:
+    model = RigidBodyAssembly("caps")
+    body = model.rigid_body("stack")
+    for name, z in (("base", 0.0), ("top", 4.0005), ("middle", 2.0)):
+        body.add(SphereGeometry(1.0).translate(0, 0, z), name=name)
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    assert kernel.disconnected_geometry_islands(contact_tol=0.0006) == []
+    (gap,) = kernel.disconnected_geometry_islands(contact_tol=0.0004)
+    assert gap.connected == 2
+    assert gap.disconnected == ("top nearest=middle distance=0.0005",)
+
+
+def test_nested_solid_connects_without_touching_the_outer_surface() -> None:
+    model = RigidBodyAssembly("nested")
+    body = model.rigid_body("core")
+    body.add(SphereGeometry(1.0), name="shell")
+    body.add(BoxGeometry((0.1, 0.1, 0.1)), name="centre")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    assert kernel.disconnected_geometry_islands(contact_tol=0.0) == []
+
+
 def test_only_one_closed_island_keeps_its_collision_mesh() -> None:
     import trimesh
 

@@ -4,7 +4,7 @@ import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import product
+from itertools import combinations, product
 from typing import TypeAlias
 
 import fcl
@@ -94,6 +94,28 @@ class _GeometryComponent:
     @cached_property
     def obj(self) -> object:
         return fcl.CollisionObject(self.local.fcl_model, fcl.Transform())
+
+    def near(self, bounds: Bounds, tol: float) -> object | None:
+        """Original triangles that reach the other component's expanded bounding box."""
+        mesh = self.local.mesh
+        vertices, faces = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+        keep = np.ones(len(faces), dtype=bool)
+        for axis, (low, high, other_low, other_high) in enumerate(
+            zip(*self.local.bounds, *bounds, strict=True)
+        ):
+            values = vertices[:, axis]
+            if low < other_low - tol:
+                keep &= (values >= other_low - tol)[faces].any(axis=1)
+            if high > other_high + tol:
+                keep &= (values <= other_high + tol)[faces].any(axis=1)
+        # Reuse the full tree when the cut would retain most of the mesh.
+        if np.count_nonzero(keep) * 2 >= len(keep):
+            return self.obj
+        if not keep.any():
+            return None
+        used, local = np.unique(faces[keep], return_inverse=True)
+        piece = trimesh.Trimesh(vertices[used], local.reshape(-1, 3), process=False)
+        return fcl.CollisionObject(_mesh_to_bvh(piece), fcl.Transform())
 
 
 class MeshCollisionKernel:
@@ -249,7 +271,7 @@ class MeshCollisionKernel:
         findings: list[GeometryConnectivityFinding] = []
         for part in self.resolved.rigid_bodies:
             components = self._geometry_components(part.name)
-            if len(components) <= 1:
+            if len(components) <= 1 or _surface_connected(components, contact_tol):
                 continue
             groups, nearest = _component_connectivity(components, contact_tol=contact_tol)
             largest = max(groups, key=lambda group: (len(group), -min(group)))
@@ -368,6 +390,25 @@ class MeshCollisionKernel:
                     )
                 )
         return tuple(components)
+
+
+def _surface_connected(components: tuple[_GeometryComponent, ...], tol: float) -> bool:
+    """Surface contacts can prove connectivity. Otherwise check full solids and nearest gaps."""
+    groups = np.arange(len(components))
+    for i, j in combinations(range(len(components)), 2):
+        a, b = components[i], components[j]
+        if groups[i] == groups[j] or _farther(a.local.bounds, b.local.bounds, tol):
+            continue
+        left = a.near(b.local.bounds, tol)
+        if left is None:
+            continue
+        right = b.near(a.local.bounds, tol)
+        if right is None:
+            continue
+        collided, distance = _object_distance(left, right)
+        if collided or 0.0 <= distance <= tol:
+            groups[groups == groups[j]] = groups[i]
+    return bool((groups == groups[0]).all())
 
 
 def _component_connectivity(
