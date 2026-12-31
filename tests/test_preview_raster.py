@@ -17,6 +17,8 @@ def test_small_faces_match_direct_raster_across_batches(perspective: bool, span:
     count = 9000
     triangles = rng.uniform(-8, 72, (count, 3, 3))
     triangles[:, 1:, :2] = triangles[:, :1, :2] + rng.uniform(-span, span, (count, 2, 2))
+    # A large bounding box and a narrow strip of actual coverage.
+    triangles[1::6, :, :2] = [(-1, -1), (65, 65), (64.75, 65)]
     triangles[:, :, 2] = rng.uniform(0.5, 5, (count, 3))
     triangles[::20, 2] = triangles[::20, 1]
     shades = rng.uniform(0.4, 1, count)
@@ -53,6 +55,17 @@ def test_first_face_wins_depth_ties_including_previous_mesh_and_batch() -> None:
     assert tuple(image[0, 6]) == (50, 60, 70)
     assert tuple(image[3, 3]) == (50, 60, 70)
     assert np.isinf(depth[5, 5])
+
+
+@pytest.mark.parametrize("perspective, expected", [(False, 2.0), (True, 16.0 / 11.0)])
+def test_sloped_face_samples_depth_at_pixel_centres(perspective: bool, expected: float) -> None:
+    # At (1.5, 1.5) the weights are 1/2, 1/4 and 1/4.
+    triangles = np.array([[[0.5, 0.5, 1.0], [4.5, 0.5, 2.0], [0.5, 4.5, 4.0]]])
+    image = np.zeros((5, 5, 3), dtype=np.uint8)
+    depth = np.full((5, 5), np.inf)
+    item = _RenderMesh("body", "part", trimesh.Trimesh(), (90, 80, 70), None)
+    _raster_mesh(image, depth, triangles, np.ones(1), np.array([True]), item, perspective)
+    assert depth[1, 1] == expected
 
 
 def test_pixels_across_large_and_empty_rectangles() -> None:
