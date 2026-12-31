@@ -27,6 +27,7 @@ from articraft.sdk._overlap import (
     _mesh_intersection_volume,
     _mesh_to_bvh,
     _points_bounds,
+    _Surface,
 )
 from articraft.sdk.assembly import PhysicsState, RigidBodyAssembly
 from articraft.sdk.errors import ValidationError
@@ -59,19 +60,13 @@ class GeometryConnectivityFinding:
 
 
 @dataclass(frozen=True)
-class _LocalMesh:
-    mesh: trimesh.Trimesh
-
-    @cached_property
-    def bounds(self) -> Bounds:
-        return _points_bounds(self.mesh.vertices)
-
-    def placed(self, transform: Mat4) -> tuple[trimesh.Trimesh, Bounds]:
+class _LocalMesh(_Surface):
+    def placed(self, transform: Mat4) -> _Surface:
         if np.array_equal(transform, _IDENTITY):
-            return self.mesh, self.bounds
+            return self
         world = self.mesh.copy()
         world.apply_transform(transform)
-        return world, _points_bounds(world.vertices)
+        return _Surface(world)
 
     @cached_property
     def fcl_model(self) -> object:
@@ -135,7 +130,7 @@ class MeshCollisionKernel:
 
     def part_world_vertices(self, part_name: str, pose: Pose) -> np.ndarray:
         entries = self._selector_entries(part_name, None, self.world_transforms(pose))
-        vertices = [entry.world_mesh.vertices for entry in entries]
+        vertices = [entry.world.mesh.vertices for entry in entries]
         if not vertices:
             raise ValidationError(f"part {part_name!r} has no geometry")
         return np.concatenate(vertices, axis=0)
@@ -150,13 +145,13 @@ class MeshCollisionKernel:
         pose: Pose,
     ) -> Bounds:
         transforms = self.world_transforms(pose)
-        return self._selector_entries(part_name, shape_name, transforms)[0].bounds
+        return self._selector_entries(part_name, shape_name, transforms)[0].world.bounds
 
     def shape_spans(self, pose: Pose) -> list[tuple[str, str, float]]:
         """Longest world-axis span of each shape, solving the pose once."""
         spans: list[tuple[str, str, float]] = []
         for entry in self._all_entries(pose):
-            low, high = entry.bounds
+            low, high = entry.world.bounds
             span = max(high[i] - low[i] for i in range(3))
             spans.append((entry.part_name, entry.shape_name, span))
         return spans
@@ -198,7 +193,7 @@ class MeshCollisionKernel:
         collisions = [
             result
             for entry_a, entry_b in pairs
-            if not _farther(entry_a.bounds, entry_b.bounds, 0.0)
+            if not _farther(entry_a.world.bounds, entry_b.world.bounds, 0.0)
             if (result := _collide_entries(entry_a, entry_b, max_contacts=max_contacts)).collided
         ]
         if collisions:
@@ -354,15 +349,13 @@ class MeshCollisionKernel:
         transform: Mat4,
     ) -> _CollisionEntry:
         local_mesh = self._local_mesh(geometry)
-        world_mesh, bounds = local_mesh.placed(transform)
         return _CollisionEntry(
             part_name=part_name,
             shape_name=shape_name,
             transformed=lambda: fcl.CollisionObject(
                 local_mesh.fcl_model, _fcl_transform(transform)
             ),
-            bounds=bounds,
-            world_mesh=world_mesh,
+            world=local_mesh.placed(transform),
         )
 
     def _local_mesh(self, geometry: bodies.Geometry) -> _LocalMesh:
@@ -430,9 +423,7 @@ def _component_connectivity(
             if not collided and _meshes_have_overlapping_bounds(
                 component.local.mesh, other.local.mesh
             ):
-                solid_intersection = _mesh_intersection_volume(
-                    component.local.mesh, other.local.mesh
-                )
+                solid_intersection = _mesh_intersection_volume(component.local, other.local)
                 if solid_intersection is not None and solid_intersection > 0.0:
                     collided, distance = True, 0.0
             if collided or distance <= contact_tol:
@@ -467,7 +458,7 @@ def _nearest(
     """Keep the first minimum. An axis gap bounds the separation from below."""
     best = None
     for a, b in pairs:
-        if best is not None and _farther(a.bounds, b.bounds, best.distance):
+        if best is not None and _farther(a.world.bounds, b.world.bounds, best.distance):
             continue
         finding = _distance_entries(a, b, max_contacts=max_contacts)
         if best is None or finding.distance < best.distance:

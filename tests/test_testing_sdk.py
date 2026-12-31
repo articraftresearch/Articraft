@@ -186,11 +186,13 @@ def test_moving_a_part_preserves_its_rest_mesh_and_bounds() -> None:
     (rest,) = kernel._all_entries({})
     (moved,) = kernel._all_entries(shifted)
     (again,) = kernel._all_entries({})
-    assert again.world_mesh is rest.world_mesh
-    assert rest.bounds == again.bounds == ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
-    assert moved.bounds == ((1.5, -0.5, -0.5), (2.5, 0.5, 0.5))
-    assert rest.world_mesh.vertices[:, 0].max() == 0.5
-    assert moved.world_mesh.vertices[:, 0].max() == 2.5
+    assert again.world is rest.world
+    assert rest.world.bounds == ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
+    assert moved.world.bounds == ((1.5, -0.5, -0.5), (2.5, 0.5, 0.5))
+    assert rest.world.mesh.vertices[:, 0].max() == 0.5
+    assert moved.world.mesh.vertices[:, 0].max() == 2.5
+    assert rest.world.solid is again.world.solid
+    assert (rest.world.solid ^ moved.world.solid).is_empty()
 
 
 def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
@@ -271,14 +273,20 @@ def test_build123d_shape_bounds_refresh_after_location_mutation() -> None:
 def test_mesh_collision_cache_refreshes_after_geometry_mutation() -> None:
     model = RigidBodyAssembly("mutable_mesh")
     root = model.rigid_body("root")
+    shell = model.rigid_body("shell")
+    shell.add(SphereGeometry(2.0), name="sphere")
+    fixed(model, "mount", root, shell)
     geometry = BoxGeometry((1.0, 1.0, 1.0))
     root.add(geometry, name="body")
     context = TestContext(model)
 
     assert context.shape_world_bounds("root", "body")[0][0] == pytest.approx(-0.5)
-    geometry.translate(2.0, 0.0, 0.0)
+    assert context.expect_collision(root, shell)
+    # Outside the sphere, but the bounding boxes still intersect.
+    geometry.translate(2.0, 2.0, 0.0)
 
     assert context.shape_world_bounds("root", "body")[0][0] == pytest.approx(1.5)
+    assert context.expect_no_collision(root, shell)
 
 
 def test_exact_checks_target_named_shapes() -> None:
