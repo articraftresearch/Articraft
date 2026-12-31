@@ -41,6 +41,7 @@ from articraft.sdk.assembly import (
     RigidBodyAssembly,
 )
 from articraft.sdk.bodies import RigidBody
+from articraft.sdk.look import Look
 from articraft.sdk.mass import ResolvedMass, resolve_mass
 from articraft.sdk.materials import Material, is_library_material
 from articraft.sdk.physics import BodyState, PhysicsScene
@@ -110,19 +111,19 @@ class _SourceGeometry:
 
 @dataclass
 class _TextureResolver:
-    resolved: dict[Material, ambientcg.TextureSet | None] = field(default_factory=dict)
-    errors: dict[Material, str] = field(default_factory=dict)
+    """Each ambientCG asset, fetched once."""
 
-    def resolve(self, kind: Material) -> ambientcg.TextureSet | None:
-        if kind.texture is None:
-            return None
-        if kind not in self.resolved:
+    resolved: dict[str, ambientcg.TextureSet | None] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+
+    def resolve(self, asset: str) -> ambientcg.TextureSet | None:
+        if asset not in self.resolved:
             try:
-                self.resolved[kind] = ambientcg.fetch_material(kind)[0]
+                self.resolved[asset] = ambientcg.fetch_texture_set(asset)
             except Exception as exc:
-                self.resolved[kind] = None
-                self.errors[kind] = f"{kind.name}: {type(exc).__name__}: {exc}"
-        return self.resolved[kind]
+                self.resolved[asset] = None
+                self.errors[asset] = f"{asset}: {type(exc).__name__}: {exc}"
+        return self.resolved[asset]
 
 
 def export_assembly(
@@ -299,10 +300,10 @@ def _write_body_geometry(
     # A sibling of parts and joints, not a child of parts: these are shared by the
     # whole object rather than belonging to any one rigid body.
     physics_materials_path = f"{scope_path.rsplit('/', 1)[0]}/physics_materials"
-    # The same Material value used by several shapes should be one prim, so a
+    # The same Look used by several shapes should be one prim, so a
     # named appearance can be attached across shapes and parts.
     appearances_path = f"{scope_path.rsplit('/', 1)[0]}/appearances"
-    shared_appearances: dict[Material, str] = {}
+    shared_appearances: dict[Look, str] = {}
     # Keyed by Material value, not name: STEEL and STEEL.but(friction=...)
     # share a name but are different substances, and must not share friction.
     shared_physics: dict[Material, str] = {}
@@ -338,20 +339,19 @@ def _write_body_geometry(
             mesh_path = f"{shapes_path}/{safe_shape}"
             material_path = f"{materials_path}/{safe_shape}"
 
-            display = shape.display_material
-            surface = shape.surface_material
+            look = shape.look
             selection = None
-            if resolver and surface and surface.texture is not None and not shape.textures:
+            if resolver and look and look.texture is not None and not shape.textures:
                 requested_shapes += 1
-                selection = resolver.resolve(surface)
-            if selection is not None and display is not None and asset_dir is not None:
+                selection = resolver.resolve(look.texture)
+            if selection is not None and look is not None and asset_dir is not None:
                 _write_textured_shape(
                     stage,
                     mesh_path,
                     material_path,
                     shape,
                     selection,
-                    display,
+                    look,
                     asset_dir,
                     trimesh_obj,
                 )
@@ -382,14 +382,14 @@ def _write_body_geometry(
             _write_physics_material(
                 stage, mesh, shape.surface_material, physics_materials_path, shared_physics
             )
-            if display is not None:
+            if look is not None:
                 # displayColor stays as a fallback for renderers that ignore
                 # UsdShade; the bound UsdPreviewSurface carries the full surface.
-                mesh.CreateDisplayColorAttr([Gf.Vec3f(*display.base_color[:3])])
-                mesh.CreateDisplayOpacityAttr([display.opacity])
+                mesh.CreateDisplayColorAttr([Gf.Vec3f(*look.color[:3])])
+                mesh.CreateDisplayOpacityAttr([look.opacity])
                 if shape.textures:
                     assert asset_dir is not None
-                    baked = bake_texture(trimesh_obj, shape.textures, display.base_color)
+                    baked = bake_texture(trimesh_obj, shape.textures, look.color)
                     path = asset_dir / f"paint_{painted_shapes}.png"
                     Image.fromarray(baked.pixels).save(path)
                     primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
@@ -397,16 +397,14 @@ def _write_body_geometry(
                     )
                     primvar.Set(Vt.Vec2fArray.FromNumpy(baked.uv.reshape(-1, 2)))  # pyright: ignore[reportAttributeAccessIssue]
                     # The atlas already includes the base color beneath transparent pixels.
-                    display = display.but(color=(1, 1, 1, display.opacity))
+                    look = look.but(color=(1, 1, 1, look.opacity))
                     maps = ambientcg.TextureSet(path.stem, str(baked.pixels.shape[0]), path)
-                    _bind_textured_material(stage, mesh, material_path, maps, display, asset_dir)
+                    _bind_textured_material(stage, mesh, material_path, maps, look, asset_dir)
                     _attrs(mesh.GetPrim(), {"material:textured": 1.0})
                     painted_shapes += 1
                 else:
-                    _bind_shared_appearance(
-                        stage, mesh, display, appearances_path, shared_appearances
-                    )
-                _attrs(mesh.GetPrim(), _material_attrs(display))
+                    _bind_shared_appearance(stage, mesh, look, appearances_path, shared_appearances)
+                _attrs(mesh.GetPrim(), _look_attrs(look))
     errors = tuple(resolver.errors.values()) if resolver is not None else ()
     return (
         paths,
@@ -426,7 +424,7 @@ def _write_textured_shape(
     material_path: str,
     shape,
     texture_set,
-    material: Material,
+    look: Look,
     asset_dir: Path,
     trimesh_obj: trimesh.Trimesh,
 ) -> None:
@@ -441,20 +439,20 @@ def _write_textured_shape(
     )
     primvar.Set(Vt.Vec2fArray.FromNumpy(uvs))  # pyright: ignore[reportAttributeAccessIssue]
 
-    tint = material.base_color[:3]
+    tint = look.color[:3]
     mesh.CreateDisplayColorAttr([Gf.Vec3f(*tint)])
-    mesh.CreateDisplayOpacityAttr([material.opacity])
-    _bind_textured_material(stage, mesh, material_path, texture_set, material, asset_dir)
+    mesh.CreateDisplayOpacityAttr([look.opacity])
+    _bind_textured_material(stage, mesh, material_path, texture_set, look, asset_dir)
     _attrs(mesh.GetPrim(), {"name": shape.name, **_substance_attrs(shape)})
     # The viewer keeps USDLoader's texture maps and layers the authored tint +
     # metalness on top (see viewer.html); these attrs carry that intent.
     _attrs(
         mesh.GetPrim(),
         {
-            "material:metallic": material.metallic,
-            "material:roughness": material.roughness,
+            "material:metallic": look.metallic,
+            "material:roughness": look.roughness,
             "material:baseColor": Gf.Vec3d(*tint),
-            "material:opacity": material.opacity,
+            "material:opacity": look.opacity,
             "material:textured": 1.0,
         },
     )
@@ -487,7 +485,7 @@ def _bind_textured_material(
     mesh: UsdGeom.Mesh,
     material_path: str,
     texture_set,
-    authored: Material,
+    look: Look,
     asset_dir: Path,
 ) -> None:
     local: dict[str, str] = {}
@@ -519,26 +517,26 @@ def _bind_textured_material(
 
     diffuse = texture("diffuseTex", local["base_color"], "sRGB")
     diffuse.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-        Gf.Vec4f(*authored.base_color)  # pyright: ignore[reportAttributeAccessIssue]
+        Gf.Vec4f(*look.color)  # pyright: ignore[reportAttributeAccessIssue]
     )
     surface.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
         diffuse.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
     )
-    if authored.opacity < 1.0:
-        surface.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(authored.opacity)
+    if look.opacity < 1.0:
+        surface.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(look.opacity)
     if "roughness" in local:
         rough = texture("roughTex", local["roughness"], "raw")
         rough.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(*([authored.roughness] * 4))  # pyright: ignore[reportAttributeAccessIssue]
+            Gf.Vec4f(*([look.roughness] * 4))  # pyright: ignore[reportAttributeAccessIssue]
         )
         surface.CreateInput("roughness", Sdf.ValueTypeNames.Float).ConnectToSource(
             rough.CreateOutput("r", Sdf.ValueTypeNames.Float)
         )
     else:
-        surface.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(authored.roughness)
-    if authored.emissive is not None:
+        surface.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(look.roughness)
+    if look.emissive is not None:
         surface.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(
-            Gf.Vec3f(*authored.emissive)
+            Gf.Vec3f(*look.emissive)
         )
     if "normal" in local:
         normal = texture("normalTex", local["normal"], "raw")
@@ -551,16 +549,16 @@ def _bind_textured_material(
         surface.CreateInput("normal", Sdf.ValueTypeNames.Normal3f).ConnectToSource(
             normal.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
         )
-    if authored.metallic > 0.0 and "metalness" in local:
+    if look.metallic > 0.0 and "metalness" in local:
         metal = texture("metalTex", local["metalness"], "raw")
         metal.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(*([authored.metallic] * 4))  # pyright: ignore[reportAttributeAccessIssue]
+            Gf.Vec4f(*([look.metallic] * 4))  # pyright: ignore[reportAttributeAccessIssue]
         )
         surface.CreateInput("metallic", Sdf.ValueTypeNames.Float).ConnectToSource(
             metal.CreateOutput("r", Sdf.ValueTypeNames.Float)
         )
     else:
-        surface.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(authored.metallic)
+        surface.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(look.metallic)
 
     material.CreateSurfaceOutput().ConnectToSource(surface.ConnectableAPI(), "surface")
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
@@ -569,41 +567,41 @@ def _bind_textured_material(
 def _bind_shared_appearance(
     stage: Usd.Stage,
     mesh: UsdGeom.Mesh,
-    appearance: Material,
+    look: Look,
     scope_path: str,
-    shared: dict[Material, str],
+    shared: dict[Look, str],
 ) -> None:
     """Bind the mesh to a prim for this appearance, defining it only once."""
 
-    path = shared.get(appearance)
+    path = shared.get(look)
     if path is None:
         UsdGeom.Scope.Define(stage, scope_path)
         path = f"{scope_path}/appearance_{len(shared)}"
-        _bind_material(stage, mesh, path, appearance)
-        shared[appearance] = path
+        _bind_look(stage, mesh, path, look)
+        shared[look] = path
         return
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(UsdShade.Material.Get(stage, path))
 
 
-def _bind_material(
+def _bind_look(
     stage: Usd.Stage,
     mesh: UsdGeom.Mesh,
     material_path: str,
-    material: Material,
+    look: Look,
 ) -> None:
     usd_material = UsdShade.Material.Define(stage, material_path)
     shader = UsdShade.Shader.Define(stage, f"{material_path}/surface")
     shader.CreateIdAttr("UsdPreviewSurface")
-    red, green, blue, alpha = material.base_color
+    red, green, blue, alpha = look.color
     shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(red, green, blue))
-    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(material.metallic)
-    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(material.roughness)
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(look.metallic)
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(look.roughness)
     shader.CreateInput("useSpecularWorkflow", Sdf.ValueTypeNames.Int).Set(0)
     if alpha < 1.0:
         shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(alpha)
-    if material.emissive is not None:
+    if look.emissive is not None:
         shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(
-            Gf.Vec3f(*material.emissive)
+            Gf.Vec3f(*look.emissive)
         )
     usd_material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(usd_material)
@@ -616,20 +614,24 @@ def _substance_attrs(shape) -> dict[str, object]:
     if shape.material is not None:
         values["material"] = shape.material.name
     if shape.coating is not None:
-        values["coating"] = shape.coating.name
+        values["coating"] = _coating_name(shape.coating)
     return values
 
 
-def _material_attrs(material: Material) -> dict[str, object]:
-    red, green, blue, alpha = material.base_color
+def _coating_name(coating: Material | Look) -> str:
+    return "paint" if isinstance(coating, Look) else coating.name
+
+
+def _look_attrs(look: Look) -> dict[str, object]:
+    red, green, blue, alpha = look.color
     values: dict[str, object] = {
-        "material:metallic": material.metallic,
-        "material:roughness": material.roughness,
+        "material:metallic": look.metallic,
+        "material:roughness": look.roughness,
         "material:baseColor": Gf.Vec3d(red, green, blue),
         "material:opacity": alpha,
     }
-    if material.emissive is not None:
-        values["material:emissive"] = Gf.Vec3d(*material.emissive)
+    if look.emissive is not None:
+        values["material:emissive"] = Gf.Vec3d(*look.emissive)
     return values
 
 
@@ -993,7 +995,7 @@ def _assembly_to_payload(
                         "geometry_type": type(shape.geometry).__name__,
                         "color": shape.color,
                         "material": _material_payload(shape.material),
-                        "coating": _material_payload(shape.coating),
+                        "coating": _coating_payload(shape.coating),
                     }
                     for shape in body._iter_shapes()
                 ],
@@ -1059,13 +1061,25 @@ def _material_payload(material: Material | None) -> dict[str, object] | None:
         "density": material.density,
         "friction": list(material.friction) if material.friction is not None else None,
         "restitution": material.restitution,
-        "base_color": list(material.base_color),
-        "metallic": material.metallic,
-        "roughness": material.roughness,
+        **_look_payload(material.look),
+    }
+
+
+def _coating_payload(coating: Material | Look | None) -> dict[str, object] | None:
+    if isinstance(coating, Look):
+        return {"name": _coating_name(coating), **_look_payload(coating)}
+    return _material_payload(coating)
+
+
+def _look_payload(look: Look) -> dict[str, object]:
+    return {
+        "base_color": list(look.color),
+        "metallic": look.metallic,
+        "roughness": look.roughness,
         # The viewer reads opacity directly; without it, alpha in base_color was
         # silently ignored and glass rendered solid.
-        "opacity": material.opacity,
-        "emissive": list(material.emissive) if material.emissive is not None else None,
+        "opacity": look.opacity,
+        "emissive": list(look.emissive) if look.emissive is not None else None,
     }
 
 
@@ -1257,9 +1271,7 @@ def _audit_assembly_usdz(
         )
 
     expected_materials = sum(
-        shape.display_material is not None
-        for body in resolved.rigid_bodies
-        for shape in body._iter_shapes()
+        shape.look is not None for body in resolved.rigid_bodies for shape in body._iter_shapes()
     )
     if material_bindings != expected_materials:
         raise RuntimeError(

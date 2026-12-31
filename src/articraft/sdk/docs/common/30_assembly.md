@@ -59,7 +59,7 @@ body.add(
     *,
     name: str,
     material: Material | None = None,
-    coating: Material | None = None,
+    coating: Material | Look | None = None,
     color: Sequence[float] | None = None,
 ) -> build123d.Shape | MeshGeometry
 ```
@@ -71,7 +71,8 @@ Apply a build123d or mesh transform before you call `add(...)`. The body does no
 transform for each shape.
 
 `material` accepts a `Material` that supplies density, contact values, and appearance. `coating`
-changes the surface without changing the core density. `color` applies a display tint.
+changes the surface without changing mass: a `Look` is paint, a `Material` also changes friction.
+`color` applies a display tint.
 
 ```python
 from build123d import Box, Pos

@@ -511,14 +511,14 @@ def _local_meshes(kernel: MeshCollisionKernel, view: ModelView | SectionView) ->
             if selected_shape_set and (part.name, shape.name) not in selected_shape_set:
                 continue
             mesh = geometry_to_trimesh(shape.geometry, kernel.mesh_tolerance)
-            appearance = shape.display_material
+            appearance = shape.look
             texture = None
             if view.color_by == "material" and appearance is not None:
                 if isinstance(view, ModelView) and shape.textures:
-                    texture = bake_texture(mesh, shape.textures, appearance.base_color)
+                    texture = bake_texture(mesh, shape.textures, appearance.color)
                 color = cast(
                     tuple[int, int, int],
-                    tuple(round(value * 255) for value in appearance.base_color[:3]),
+                    tuple(round(value * 255) for value in appearance.color[:3]),
                 )
             elif view.color_by == "shape":
                 color = _stable_color(f"{part.name}/{shape.name}")

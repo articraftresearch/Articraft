@@ -21,8 +21,6 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from articraft.sdk.materials import Material
-
 
 @dataclass(frozen=True, slots=True)
 class TextureSet:
@@ -48,13 +46,6 @@ class TextureSet:
         return found
 
 
-@dataclass(frozen=True, slots=True)
-class MaterialSpec:
-    """ambientCG source for one built-in surface."""
-
-    asset: str
-
-
 _URL = "https://ambientcg.com/get?file={asset}_{res}-JPG.zip"
 _CACHE_ROOT = Path.home() / ".cache" / "articraft" / "ambientcg"
 _DOWNLOAD_TIMEOUT_SECONDS = 30
@@ -77,7 +68,7 @@ def fetch_texture_set(
     """Download (or reuse cached) an ambientCG material set for ``asset``.
 
     Raises ``RuntimeError`` if the zip cannot be fetched or has no color map, so
-    callers can fall back to a parametric ``Material``.
+    callers can fall back to a parametric ``Look``.
     """
 
     cache = (cache_root or _CACHE_ROOT) / asset / resolution
@@ -97,27 +88,6 @@ def fetch_texture_set(
         roughness=found.get("roughness"),
         normal=found.get("normal"),
         metalness=found.get("metalness"),
-    )
-
-
-def fetch_material(
-    kind: Material,
-    *,
-    resolution: str = "1K",
-    cache_root: Path | None = None,
-) -> tuple[TextureSet, MaterialSpec]:
-    """Fetch the texture set and rendering metadata for ``kind``.
-
-    The asset comes from the material itself, so a derived material keeps the
-    texture of whatever it was derived from.
-    """
-
-    if kind.texture is None:
-        raise RuntimeError(f"material {kind.name!r} has no texture")
-    spec = MaterialSpec(kind.texture)
-    return (
-        fetch_texture_set(spec.asset, resolution=resolution, cache_root=cache_root),
-        spec,
     )
 
 
