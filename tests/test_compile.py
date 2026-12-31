@@ -184,7 +184,7 @@ def run_tests() -> TestReport:
     assert env.compile_path(run_dir)["status"] == "success"
 
 
-def test_compile_worker_runs_from_run_dir_without_api_credentials(monkeypatch, tmp_path) -> None:
+def test_compile_worker_isolates_credentials_and_native_output(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
     monkeypatch.setenv("EXAMPLE_API_KEY", "example-secret")
     monkeypatch.setenv("VISIBLE_SETTING", "visible")
@@ -198,6 +198,7 @@ from pathlib import Path
 from build123d import Box
 from articraft.sdk import RigidBodyAssembly, TestContext, TestReport
 
+os.write(1, b"native CAD warning\\n")
 Path("worker-boundary.json").write_text(json.dumps({
     "cwd": str(Path.cwd()),
     "openai": os.environ.get("OPENAI_API_KEY"),
@@ -214,6 +215,7 @@ def run_tests() -> TestReport:
 
     result = env.compile_path(run_dir)
     assert result["status"] == "success", result
+    assert "native CAD warning" in result["stderr"]
     child = json.loads(
         run_dir.joinpath("workspace", "worker-boundary.json").read_text(encoding="utf-8")
     )

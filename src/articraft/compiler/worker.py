@@ -456,4 +456,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Native CAD diagnostics bypass Python's stdout capture. Reserve the pipe for JSON.
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as reply, contextlib.redirect_stdout(reply):
+        os.dup2(2, 1)
+        raise SystemExit(main())
