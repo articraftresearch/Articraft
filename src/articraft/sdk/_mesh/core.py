@@ -549,9 +549,21 @@ class MeshGeometry:
         self.faces.extend((a + offset, b + offset, c + offset) for a, b, c in other.faces)
         return self
 
+    def _positions(self) -> NDArray[np.float64]:
+        # Faces can be incomplete while editing the mesh.
+        return self._array_cache[1] if self._array_cache else _vertex_array(self.vertices)
+
+    def _move_vertices(self, points: NDArray[np.float64]) -> None:
+        """Moving vertices preserves their count and the validated face indices."""
+        cached = self._array_cache
+        object.__setattr__(self, "vertices", self._rows(points))
+        self._mark_changed()
+        if cached and np.isfinite(points).all():
+            self._store_array_cache(np.ascontiguousarray(points), cached[2])
+
     def translate(self, dx: float, dy: float, dz: float) -> MeshGeometry:
         delta = _vec3((dx, dy, dz), name="translation")
-        self.vertices = [_v_add(vertex, delta) for vertex in self.vertices]
+        self._move_vertices(self._positions() + delta)
         return self
 
     def scale(self, sx: float, sy: float | None = None, sz: float | None = None) -> MeshGeometry:
@@ -560,10 +572,7 @@ class MeshGeometry:
             raise ValueError("scale values must be finite")
         if any(abs(value) <= _EPS for value in values):
             raise ValueError("scale values must be non-zero")
-        self.vertices = [
-            (vertex[0] * values[0], vertex[1] * values[1], vertex[2] * values[2])
-            for vertex in self.vertices
-        ]
+        self._move_vertices(self._positions() * values)
         if values[0] * values[1] * values[2] < 0.0:
             self.faces = [(a, c, b) for a, b, c in self.faces]
         return self
@@ -581,10 +590,7 @@ class MeshGeometry:
         if not math.isfinite(angle):
             raise ValueError("angle must be finite")
         matrix = trimesh.transformations.rotation_matrix(angle, direction, point=pivot)
-        self.vertices = [
-            (float(x), float(y), float(z))
-            for x, y, z in trimesh.transform_points(self._mesh_arrays()[0], matrix)
-        ]
+        self._move_vertices(trimesh.transform_points(self._mesh_arrays()[0], matrix))
         return self
 
     def rotate_x(self, angle: float) -> MeshGeometry:

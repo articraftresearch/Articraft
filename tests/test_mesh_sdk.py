@@ -103,6 +103,20 @@ def test_mesh_geometry_rotation_round_trip_and_obj_output() -> None:
     assert round_trip.to_obj().startswith("o mesh\nv ")
 
 
+def test_moved_vertices_stay_editable_and_mirroring_reverses_winding() -> None:
+    mesh = MeshGeometry([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
+    original = mesh.to_trimesh()
+    mesh.rotate_z(math.pi / 2).translate(2, 3, 4)
+    moved = mesh.to_trimesh()
+    np.testing.assert_allclose(moved.vertices, [(2, 3, 4), (2, 4, 4), (1, 3, 4)])
+    np.testing.assert_array_equal(moved.faces, original.faces)
+
+    mesh.vertices[1] = (4, 5, 6)
+    mirrored = mesh.scale(-1, 1, 1).to_trimesh()
+    np.testing.assert_array_equal(mirrored.vertices[1], (-4, 5, 6))
+    np.testing.assert_array_equal(mirrored.faces, [(0, 2, 1)])
+
+
 @pytest.mark.parametrize(
     "geometry",
     [
