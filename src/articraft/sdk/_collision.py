@@ -33,6 +33,7 @@ from articraft.sdk.errors import ValidationError
 
 Mat4: TypeAlias = np.ndarray
 Pose: TypeAlias = Mapping[str, float] | PhysicsState
+_IDENTITY = np.eye(4)
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,17 @@ class _LocalMesh:
     mesh: trimesh.Trimesh
 
     @cached_property
+    def bounds(self) -> Bounds:
+        return _points_bounds(self.mesh.vertices)
+
+    def placed(self, transform: Mat4) -> tuple[trimesh.Trimesh, Bounds]:
+        if np.array_equal(transform, _IDENTITY):
+            return self.mesh, self.bounds
+        world = self.mesh.copy()
+        world.apply_transform(transform)
+        return world, _points_bounds(world.vertices)
+
+    @cached_property
     def fcl_model(self) -> object:
         return _mesh_to_bvh(self.mesh)
 
@@ -82,10 +94,6 @@ class _GeometryComponent:
     @cached_property
     def obj(self) -> object:
         return fcl.CollisionObject(self.local.fcl_model, fcl.Transform())
-
-    @cached_property
-    def bounds(self) -> Bounds:
-        return _points_bounds(self.local.mesh.vertices)
 
 
 class MeshCollisionKernel:
@@ -324,15 +332,14 @@ class MeshCollisionKernel:
         transform: Mat4,
     ) -> _CollisionEntry:
         local_mesh = self._local_mesh(geometry)
-        world_mesh = local_mesh.mesh.copy()
-        world_mesh.apply_transform(transform)
+        world_mesh, bounds = local_mesh.placed(transform)
         return _CollisionEntry(
             part_name=part_name,
             shape_name=shape_name,
             transformed=lambda: fcl.CollisionObject(
                 local_mesh.fcl_model, _fcl_transform(transform)
             ),
-            bounds=_points_bounds(world_mesh.vertices),
+            bounds=bounds,
             world_mesh=world_mesh,
         )
 
@@ -376,7 +383,7 @@ def _component_connectivity(
             # A pair matters if it can touch or improve either nearest-neighbor diagnostic.
             if index in nearest and other_index in nearest:
                 limit = max(contact_tol, nearest[index][1], nearest[other_index][1])
-                if _farther(component.bounds, other.bounds, limit):
+                if _farther(component.local.bounds, other.local.bounds, limit):
                     continue
             collided, distance = _object_distance(component.obj, other.obj)
             if not collided and _meshes_have_overlapping_bounds(

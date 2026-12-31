@@ -176,6 +176,23 @@ def test_tiny_rotation_can_close_a_gap_far_from_the_pivot() -> None:
     assert kernel.collision_between("a", "b", {"turn": 9e-9}).collided
 
 
+def test_moving_a_part_preserves_its_rest_mesh_and_bounds() -> None:
+    model = RigidBodyAssembly("poses")
+    body = model.rigid_body("body")
+    add_box(body, "shape")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    shifted = model.physics_state({body: JointFrame(xyz=(2.0, 0.0, 0.0))})
+
+    (rest,) = kernel._all_entries({})
+    (moved,) = kernel._all_entries(shifted)
+    (again,) = kernel._all_entries({})
+    assert again.world_mesh is rest.world_mesh
+    assert rest.bounds == again.bounds == ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
+    assert moved.bounds == ((1.5, -0.5, -0.5), (2.5, 0.5, 0.5))
+    assert rest.world_mesh.vertices[:, 0].max() == 0.5
+    assert moved.world_mesh.vertices[:, 0].max() == 2.5
+
+
 def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
     model = RigidBodyAssembly("state")
     body = model.rigid_body("body")
