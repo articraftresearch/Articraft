@@ -894,8 +894,10 @@ def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> Non
         kernel.part_world_bounds("base", {})
         assert not build.called
         groups = kernel.disconnected_geometry_islands(contact_tol=0.001)
-        assert distance.call_count < 15
-        assert build.call_count == 6
+        assert distance.call_count == 2
+        assert build.call_count == 4  # Only the detached pairs need nearest-gap diagnostics.
+        assert kernel.disconnected_geometry_islands(contact_tol=0.001) == groups
+        assert build.call_count == 4
         assert kernel.disconnected_geometry_islands(contact_tol=19.0) == []
         assert build.call_count == 6
     assert groups[0].disconnected == (
@@ -937,6 +939,19 @@ def test_nested_solid_connects_without_touching_the_outer_surface() -> None:
     kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
 
     assert kernel.disconnected_geometry_islands(contact_tol=0.0) == []
+
+
+def test_equal_gaps_prefer_the_first_shape_even_when_its_box_is_farther() -> None:
+    model = RigidBodyAssembly("equal_gaps")
+    body = model.rigid_body("base")
+    body.add(BoxGeometry((1, 1, 1)).translate(6, 0, 0), name="axial")
+    body.add(BoxGeometry((1, 1, 1)).translate(4, 5, 0), name="diagonal")
+    body.add(BoxGeometry((1, 1, 1)), name="probe")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    (gap,) = kernel.disconnected_geometry_islands(contact_tol=0.0)
+    assert gap.connected == 1
+    assert gap.disconnected[-1] == "probe nearest=axial distance=5"
 
 
 def test_only_one_closed_island_keeps_its_collision_mesh() -> None:

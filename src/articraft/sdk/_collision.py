@@ -11,8 +11,6 @@ import fcl
 import igl.predicates
 import numpy as np
 import trimesh
-from scipy import sparse
-from scipy.sparse.csgraph import connected_components
 
 from articraft.sdk import bodies
 from articraft.sdk._mesh.core import MeshGeometry, geometry_to_trimesh
@@ -172,7 +170,7 @@ class MeshCollisionKernel:
         collisions = [
             result
             for entry_a, entry_b in pairs
-            if not _farther(entry_a.world.bounds, entry_b.world.bounds, 0.0)
+            if _gap_bound(entry_a.world.bounds, entry_b.world.bounds) <= 0.0
             if (result := _collide_entries(entry_a, entry_b, max_contacts=max_contacts)).collided
         ]
         if collisions:
@@ -245,31 +243,24 @@ class MeshCollisionKernel:
         findings: list[GeometryConnectivityFinding] = []
         for part in self.resolved.rigid_bodies:
             components = self._geometry_components(part.name)
-            if len(components) <= 1 or _surface_connected(components, contact_tol):
+            if len(components) <= 1:
                 continue
-            groups, nearest = _component_connectivity(components, contact_tol=contact_tol)
-            largest = max(groups, key=lambda group: (len(group), -min(group)))
+            islands = _Islands(components)
+            largest = islands.largest(contact_tol)
             if len(largest) == len(components):
                 continue
 
-            disconnected: list[str] = []
-            for index, component in enumerate(components):
-                if index in largest:
-                    continue
-                nearest_index, distance = nearest.get(index, (None, None))
-                if nearest_index is None or distance is None:
-                    disconnected.append(component.name)
-                else:
-                    disconnected.append(
-                        f"{component.name} nearest={components[nearest_index].name} "
-                        f"distance={distance:.6g}"
-                    )
+            disconnected = tuple(
+                islands.nearest_gap(index)
+                for index in range(len(components))
+                if index not in largest
+            )
             findings.append(
                 GeometryConnectivityFinding(
                     part=part.name,
                     connected=len(largest),
                     total=len(components),
-                    disconnected=tuple(disconnected),
+                    disconnected=disconnected,
                     contact_tol=contact_tol,
                 )
             )
@@ -364,25 +355,59 @@ class MeshCollisionKernel:
         return tuple(components)
 
 
-def _surface_connected(components: tuple[_GeometryComponent, ...], tol: float) -> bool:
-    """Test crossings first. Only build distance trees for gaps between remaining groups."""
-    groups = np.arange(len(components))
-    gaps: list[tuple[int, int]] = []
-    for i, j in combinations(range(len(components)), 2):
-        a, b = components[i].local, components[j].local
-        if groups[i] == groups[j] or _farther(a.bounds, b.bounds, tol):
-            continue
-        if _intersects(a.mesh, b.mesh):
-            groups[groups == groups[j]] = groups[i]
-        else:
-            gaps.append((i, j))
-    for i, j in gaps:
-        if groups[i] == groups[j]:
-            continue
-        collided, distance = _object_distance(components[i].obj, components[j].obj)
-        if collided or 0.0 <= distance <= tol:
-            groups[groups == groups[j]] = groups[i]
-    return bool((groups == groups[0]).all())
+class _Islands:
+    """A single part's connectivity check and its nearest-gap diagnostics."""
+
+    def __init__(self, components: tuple[_GeometryComponent, ...]) -> None:
+        self.components = components
+        self._gaps: dict[tuple[int, int], float] = {}
+
+    def _gap(self, i: int, j: int) -> float:
+        if j < i:
+            i, j = j, i
+        if (i, j) not in self._gaps:
+            self._gaps[i, j] = _component_gap(self.components[i], self.components[j])
+        return self._gaps[i, j]
+
+    def largest(self, tol: float) -> set[int]:
+        """Join surface crossings first. Only test gaps between remaining groups."""
+        components = self.components
+        groups = np.arange(len(components))
+        pending: list[tuple[int, int]] = []
+        for i, j in combinations(range(len(components)), 2):
+            a, b = components[i].local, components[j].local
+            if groups[i] == groups[j] or _gap_bound(a.bounds, b.bounds) > tol:
+                continue
+            if _intersects(a.mesh, b.mesh):
+                groups[groups == groups[j]] = groups[i]
+            else:
+                pending.append((i, j))
+        for i, j in pending:
+            if groups[i] != groups[j] and self._gap(i, j) <= tol:
+                groups[groups == groups[j]] = groups[i]
+        # On a tie, keep the island containing the first component.
+        largest = np.bincount(groups)[groups].argmax()
+        return set(map(int, np.flatnonzero(groups == groups[largest])))
+
+    def nearest_gap(self, index: int) -> str:
+        """Only detached components need exact diagnostics. Test nearby boxes first."""
+        components = self.components
+        component = components[index]
+        candidates = (
+            (_gap_bound(component.local.bounds, other.local.bounds), j)
+            for j, other in enumerate(components)
+            if j != index
+        )
+        best: tuple[float, int] | None = None
+        for lower, j in sorted(candidates):
+            if best is not None and lower > best[0]:
+                break
+            candidate = (self._gap(index, j), j)
+            if best is None or candidate < best:
+                best = candidate
+        assert best is not None
+        distance, nearest = best
+        return f"{component.name} nearest={components[nearest].name} distance={distance:.6g}"
 
 
 def _intersects(a: trimesh.Trimesh, b: trimesh.Trimesh) -> bool:
@@ -395,52 +420,13 @@ def _intersects(a: trimesh.Trimesh, b: trimesh.Trimesh) -> bool:
     return hit
 
 
-def _component_connectivity(
-    components: tuple[_GeometryComponent, ...],
-    *,
-    contact_tol: float,
-) -> tuple[list[set[int]], dict[int, tuple[int, float]]]:
-    touching: list[tuple[int, int]] = []
-    nearest: dict[int, tuple[int, float]] = {}
-    for index, component in enumerate(components):
-        for other_index in range(index + 1, len(components)):
-            other = components[other_index]
-            # A pair matters if it can touch or improve either nearest-neighbor diagnostic.
-            if index in nearest and other_index in nearest:
-                limit = max(contact_tol, nearest[index][1], nearest[other_index][1])
-                if _farther(component.local.bounds, other.local.bounds, limit):
-                    continue
-            collided, distance = _object_distance(component.obj, other.obj)
-            if not collided and _meshes_have_overlapping_bounds(
-                component.local.mesh, other.local.mesh
-            ):
-                solid_intersection = _mesh_intersection_volume(component.local, other.local)
-                if solid_intersection is not None and solid_intersection > 0.0:
-                    collided, distance = True, 0.0
-            if collided or distance <= contact_tol:
-                touching.append((index, other_index))
-            _remember_nearest(nearest, index, other_index, distance)
-            _remember_nearest(nearest, other_index, index, distance)
-
-    count = len(components)
-    graph = sparse.coo_matrix(
-        (np.ones(len(touching)), tuple(np.asarray(touching, dtype=np.int64).reshape(-1, 2).T)),
-        shape=(count, count),
-    )
-    group_count, labels = connected_components(graph, directed=False)
-    groups = [set(map(int, np.flatnonzero(labels == label))) for label in range(group_count)]
-    return groups, nearest
-
-
-def _remember_nearest(
-    nearest: dict[int, tuple[int, float]],
-    index: int,
-    other_index: int,
-    distance: float,
-) -> None:
-    current = nearest.get(index)
-    if current is None or distance < current[1]:
-        nearest[index] = (other_index, distance)
+def _component_gap(a: _GeometryComponent, b: _GeometryComponent) -> float:
+    collided, distance = _object_distance(a.obj, b.obj)
+    if not collided and _meshes_have_overlapping_bounds(a.local.mesh, b.local.mesh):
+        volume = _mesh_intersection_volume(a.local, b.local)
+        if volume is not None and volume > 0.0:
+            return 0.0
+    return distance
 
 
 def _nearest(
@@ -449,7 +435,7 @@ def _nearest(
     """Keep the first minimum. An axis gap bounds the separation from below."""
     best = None
     for a, b in pairs:
-        if best is not None and _farther(a.world.bounds, b.world.bounds, best.distance):
+        if best is not None and _gap_bound(a.world.bounds, b.world.bounds) > best.distance:
             continue
         finding = _distance_entries(a, b, max_contacts=max_contacts)
         if best is None or finding.distance < best.distance:
@@ -457,13 +443,11 @@ def _nearest(
     return best
 
 
-def _farther(a: Bounds, b: Bounds, distance: float) -> bool:
+def _gap_bound(a: Bounds, b: Bounds) -> float:
     # Trimesh can round a tiny rotation to identity. Its error depends on all axes.
     margin = 1e-6 * max(1.0, -min(a[0]), -min(b[0]), *a[1], *b[1])
-    for low_a, high_a, low_b, high_b in zip(*a, *b, strict=True):
-        if max(low_a - high_b, low_b - high_a) > distance + margin:
-            return True
-    return False
+    gap = max(max(lo_a - hi_b, lo_b - hi_a) for lo_a, hi_a, lo_b, hi_b in zip(*a, *b, strict=True))
+    return gap - margin
 
 
 def _distance_entries(
