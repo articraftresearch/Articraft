@@ -515,10 +515,10 @@ def _local_meshes(kernel: MeshCollisionKernel, view: ModelView | SectionView) ->
             texture = None
             if view.color_by == "material" and appearance is not None:
                 if isinstance(view, ModelView) and shape.textures:
-                    texture = bake_texture(mesh, shape.textures, appearance.rgba)
+                    texture = bake_texture(mesh, shape.textures, appearance.color)
                 color = cast(
                     tuple[int, int, int],
-                    tuple(round(value * 255) for value in appearance.rgba[:3]),
+                    tuple(round(value * 255) for value in appearance.color[:3]),
                 )
             elif view.color_by == "shape":
                 color = _stable_color(f"{part.name}/{shape.name}")

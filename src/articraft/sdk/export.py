@@ -385,11 +385,11 @@ def _write_body_geometry(
             if look is not None:
                 # displayColor stays as a fallback for renderers that ignore
                 # UsdShade; the bound UsdPreviewSurface carries the full surface.
-                mesh.CreateDisplayColorAttr([Gf.Vec3f(*look.rgba[:3])])
+                mesh.CreateDisplayColorAttr([Gf.Vec3f(*look.color[:3])])
                 mesh.CreateDisplayOpacityAttr([look.opacity])
                 if shape.textures:
                     assert asset_dir is not None
-                    baked = bake_texture(trimesh_obj, shape.textures, look.rgba)
+                    baked = bake_texture(trimesh_obj, shape.textures, look.color)
                     path = asset_dir / f"paint_{painted_shapes}.png"
                     Image.fromarray(baked.pixels).save(path)
                     primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(  # pyright: ignore[reportAttributeAccessIssue]
@@ -439,7 +439,7 @@ def _write_textured_shape(
     )
     primvar.Set(Vt.Vec2fArray.FromNumpy(uvs))  # pyright: ignore[reportAttributeAccessIssue]
 
-    tint = look.rgba[:3]
+    tint = look.color[:3]
     mesh.CreateDisplayColorAttr([Gf.Vec3f(*tint)])
     mesh.CreateDisplayOpacityAttr([look.opacity])
     _bind_textured_material(stage, mesh, material_path, texture_set, look, asset_dir)
@@ -517,7 +517,7 @@ def _bind_textured_material(
 
     diffuse = texture("diffuseTex", local["base_color"], "sRGB")
     diffuse.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-        Gf.Vec4f(*look.rgba)  # pyright: ignore[reportAttributeAccessIssue]
+        Gf.Vec4f(*look.color)  # pyright: ignore[reportAttributeAccessIssue]
     )
     surface.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
         diffuse.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
@@ -592,7 +592,7 @@ def _bind_look(
     usd_material = UsdShade.Material.Define(stage, material_path)
     shader = UsdShade.Shader.Define(stage, f"{material_path}/surface")
     shader.CreateIdAttr("UsdPreviewSurface")
-    red, green, blue, alpha = look.rgba
+    red, green, blue, alpha = look.color
     shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(red, green, blue))
     shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(look.metallic)
     shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(look.roughness)
@@ -623,7 +623,7 @@ def _coating_name(coating: Material | Look) -> str:
 
 
 def _look_attrs(look: Look) -> dict[str, object]:
-    red, green, blue, alpha = look.rgba
+    red, green, blue, alpha = look.color
     values: dict[str, object] = {
         "material:metallic": look.metallic,
         "material:roughness": look.roughness,
@@ -1073,7 +1073,7 @@ def _coating_payload(coating: Material | Look | None) -> dict[str, object] | Non
 
 def _look_payload(look: Look) -> dict[str, object]:
     return {
-        "base_color": list(look.rgba),
+        "base_color": list(look.color),
         "metallic": look.metallic,
         "roughness": look.roughness,
         # The viewer reads opacity directly; without it, alpha in base_color was

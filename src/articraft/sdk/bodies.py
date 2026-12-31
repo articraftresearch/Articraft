@@ -58,8 +58,8 @@ class _ShapeData:
         return (look or Look()).but(color=self.tint)
 
     @property
-    def color(self) -> Color | None:
-        return None if self.look is None else self.look.rgba
+    def color(self) -> tuple[float, ...] | None:
+        return None if self.look is None else self.look.color
 
 
 @dataclass(eq=False)
@@ -198,19 +198,7 @@ class RigidBody:
         if not self._shapes:
             raise ValidationError(f"rigid body {self.name!r} must contain at least one shape")
         for name, entry in self._shapes.items():
-            if name != entry.name:
-                raise ValidationError(f"rigid body {self.name!r} has an invalid shape name")
             _validate_geometry(entry.geometry, context=f"rigid body {self.name!r} shape {name!r}")
-            if entry.material is not None:
-                _as_material(
-                    entry.material,
-                    field_name=f"rigid body {self.name!r} shape {name!r} material",
-                )
-            if entry.coating is not None:
-                _as_coating(
-                    entry.coating,
-                    field_name=f"rigid body {self.name!r} shape {name!r} coating",
-                )
 
 
 RigidBodyRef: TypeAlias = str | RigidBody

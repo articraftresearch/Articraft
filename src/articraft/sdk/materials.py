@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import ClassVar, TypeAlias
 
-from articraft.sdk._values import UNSPECIFIED, Unspecified, _positive
+from articraft.sdk._values import _positive
 from articraft.sdk.errors import ValidationError
 from articraft.sdk.look import Look, Rgb, _as_unit
 
@@ -85,31 +85,28 @@ class Material:
         *,
         name: str | None = None,
         density: float | None = None,
-        friction: Friction | None | Unspecified = UNSPECIFIED,
-        restitution: float | None | Unspecified = UNSPECIFIED,
+        friction: Friction | None = None,
+        restitution: float | None = None,
         color: Sequence[float] | None = None,
         metallic: float | None = None,
         roughness: float | None = None,
-        emissive: Rgb | None | Unspecified = UNSPECIFIED,
+        emissive: Rgb | None = None,
     ) -> Material:
         """This material with some properties changed, keeping the rest.
 
         A derived material keeps its origin's texture, so brushed steel still
-        looks like steel when textures are enabled. Pass ``None`` to clear
-        friction, restitution, or emissive values.
+        looks like steel when textures are enabled.
         """
-
-        look = self.look.but(color=color, metallic=metallic, roughness=roughness, emissive=emissive)
-        changes: dict[str, object] = {"look": look}
-        if name is not None:
-            changes["name"] = name
-        if density is not None:
-            changes["density"] = density
-        if friction is not UNSPECIFIED:
-            changes["friction"] = friction
-        if restitution is not UNSPECIFIED:
-            changes["restitution"] = restitution
-        return replace(self, **changes)  # pyright: ignore[reportArgumentType]
+        given = {
+            "name": name,
+            "density": density,
+            "friction": friction,
+            "restitution": restitution,
+            "look": self.look.but(
+                color=color, metallic=metallic, roughness=roughness, emissive=emissive
+            ),
+        }
+        return replace(self, **{key: value for key, value in given.items() if value is not None})  # pyright: ignore[reportArgumentType]
 
     @property
     def static_friction(self) -> float | None:

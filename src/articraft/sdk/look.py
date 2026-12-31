@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TypeAlias
 
-from articraft.sdk._values import UNSPECIFIED, Unspecified, _as_vec3
+from articraft.sdk._values import _as_vec3
 from articraft.sdk.errors import ValidationError
 
 Color: TypeAlias = tuple[float, float, float, float]
@@ -27,7 +27,7 @@ class Look:
     are enabled.
     """
 
-    color: Color | Rgb = (0.8, 0.8, 0.8, 1.0)
+    color: tuple[float, ...] = (0.8, 0.8, 0.8, 1.0)
     metallic: float = 0.0
     roughness: float = 0.6
     emissive: Rgb | None = None
@@ -47,32 +47,15 @@ class Look:
         color: Sequence[float] | None = None,
         metallic: float | None = None,
         roughness: float | None = None,
-        emissive: Rgb | None | Unspecified = UNSPECIFIED,
+        emissive: Rgb | None = None,
     ) -> Look:
-        """This look with some properties changed. Its texture stays, and ``emissive=None``
-        clears the glow.
-        """
-
-        changes: dict[str, object] = {}
-        if color is not None:
-            changes["color"] = color
-        if metallic is not None:
-            changes["metallic"] = metallic
-        if roughness is not None:
-            changes["roughness"] = roughness
-        if emissive is not UNSPECIFIED:
-            changes["emissive"] = emissive
-        return replace(self, **changes)  # pyright: ignore[reportArgumentType]
-
-    @property
-    def rgba(self) -> Color:
-        """``color``, whose alpha is always set once the look is made."""
-        red, green, blue, *alpha = self.color
-        return (red, green, blue, alpha[0])
+        """This look with some properties changed, keeping the rest."""
+        given = {"color": color, "metallic": metallic, "roughness": roughness, "emissive": emissive}
+        return replace(self, **{name: value for name, value in given.items() if value is not None})  # pyright: ignore[reportArgumentType]
 
     @property
     def opacity(self) -> float:
-        return self.rgba[3]
+        return self.color[3]
 
 
 def _as_color(value: Sequence[float], *, field_name: str) -> Color:

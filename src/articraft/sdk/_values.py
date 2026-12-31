@@ -18,13 +18,6 @@ from articraft.sdk.errors import ValidationError
 Vec3: TypeAlias = tuple[float, float, float]
 
 
-class Unspecified:
-    """An argument left out, where ``None`` means something."""
-
-
-UNSPECIFIED = Unspecified()
-
-
 def _as_vec3(value: Iterable[float], field_name: str) -> Vec3:
     if isinstance(value, (str, bytes)):
         raise ValidationError(f"{field_name} must have 3 numeric values")
