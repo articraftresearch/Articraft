@@ -340,22 +340,12 @@ def _shade(
         mesh_vertices = vertices[vertex_offset : vertex_offset + count]
         screen = projected[vertex_offset : vertex_offset + count]
         vertex_offset += count
-        triangles = screen[np.asarray(item.mesh.faces)]
-        world_triangles = mesh_vertices[np.asarray(item.mesh.faces)]
-        normals = np.cross(
-            world_triangles[:, 1] - world_triangles[:, 0],
-            world_triangles[:, 2] - world_triangles[:, 0],
-        )
-        lengths = np.linalg.norm(normals, axis=1)
-        valid = lengths > 1e-14
-        normals[valid] /= lengths[valid, None]
-        shades = 0.42 + 0.58 * np.abs(normals @ light)
         _raster_mesh(
             image_array,
             depth_buffer,
-            triangles,
-            shades,
-            valid,
+            screen,
+            mesh_vertices,
+            light,
             item,
             view.projection == "perspective",
         )
@@ -563,34 +553,54 @@ _FACE_BATCH = 8192
 _INSIDE_EPSILON = 1e-9
 
 
+def _pixel_bounds(coords: np.ndarray, size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Half-open range of pixel centers that can pass the barycentric test."""
+    a, b, c = coords.T
+    low = np.minimum(np.minimum(a, b), c)
+    high = np.maximum(np.maximum(a, b), c)
+    padding = 2 * _INSIDE_EPSILON * np.maximum(1, high - low)
+    lower = np.ceil(low - 0.5 - padding).astype(int).clip(0, size)
+    upper = (np.floor(high - 0.5 + padding).astype(int) + 1).clip(0, size)
+    return lower, upper
+
+
+def _lighting(triangles: np.ndarray, light: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    a, b, c = triangles.transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    lengths = np.linalg.norm(normals, axis=1)
+    valid = lengths > 1e-14
+    normals = normals[valid] / lengths[valid, None]
+    return valid, 0.42 + 0.58 * np.abs(normals @ light)
+
+
 def _raster_mesh(
     image: np.ndarray,
     depth_buffer: np.ndarray,
-    triangles: np.ndarray,
-    shades: np.ndarray,
-    valid: np.ndarray,
+    screen: np.ndarray,
+    vertices: np.ndarray,
+    light: np.ndarray,
     item: _RenderMesh,
     perspective: bool,
 ) -> None:
     height, width = depth_buffer.shape
-    for start in range(0, len(triangles), _FACE_BATCH):
-        indices = start + np.flatnonzero(valid[start : start + _FACE_BATCH])
+    faces = np.asarray(item.mesh.faces)
+    for start in range(0, len(faces), _FACE_BATCH):
+        batch = faces[start : start + _FACE_BATCH]
+        left, right = _pixel_bounds(screen[:, 0][batch], width)
+        top, bottom = _pixel_bounds(screen[:, 1][batch], height)
+        area = (right - left) * (bottom - top)
+        indices = np.flatnonzero(area)
         if not len(indices):
             continue
-        group = triangles[indices]
-        # Only pixel centers inside the bounds can pass the barycentric test.
-        xy = group[:, :, :2]
-        a, b, c = xy.transpose(1, 0, 2)
-        low = np.minimum(np.minimum(a, b), c)
-        high = np.maximum(np.maximum(a, b), c)
-        padding = 2 * _INSIDE_EPSILON * np.maximum(1, high - low)
-        lower = np.ceil(low - 0.5 - padding).astype(int).clip(0, (width, height))
-        upper = (np.floor(high - 0.5 + padding).astype(int) + 1).clip(0, (width, height))
-        colors = np.clip(shades[indices, None] * item.color, 0, 255).astype(np.uint8)
+        valid, shades = _lighting(vertices[batch[indices]], light)
+        indices = indices[valid]
+        group = screen[batch[indices]]
+        lower = np.column_stack((left[indices], top[indices]))
+        upper = np.column_stack((right[indices], bottom[indices]))
+        colors = np.clip(shades[:, None] * item.color, 0, 255).astype(np.uint8)
         # A few long diagonals must not send a batch of tiny faces through scalar draws.
-        if item.texture is not None or np.median((upper - lower).prod(axis=1)) > 512:
-            for i in np.flatnonzero((upper > lower).all(axis=1)):
-                index = int(indices[i])
+        if item.texture is not None or np.median(area) > 512:
+            for i, index in enumerate(indices):
                 _raster_triangle(
                     image,
                     depth_buffer,
@@ -599,14 +609,14 @@ def _raster_mesh(
                     upper[i],
                     colors[i],
                     item.texture,
-                    index,
-                    shades[index],
+                    start + int(index),
+                    shades[i],
                     perspective,
                 )
             continue
-        for y, x, faces in _face_pixels(xy, lower, upper):
-            inside, depth, _ = _coverage(group.transpose(1, 2, 0), x, y, perspective, faces)
-            _paint_closest(image, depth_buffer, y * width + x, faces, colors, inside, depth)
+        for y, x, samples in _face_pixels(group[:, :, :2], lower, upper):
+            inside, depth, _ = _coverage(group.transpose(1, 2, 0), x, y, perspective, samples)
+            _paint_closest(image, depth_buffer, y * width + x, samples, colors, inside, depth)
 
 
 def _face_pixels(
