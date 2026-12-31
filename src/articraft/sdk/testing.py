@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MethodType
 from typing import ClassVar, cast
 
 import igl
@@ -161,7 +162,7 @@ class TestContext:
     _state: PhysicsState | None = field(default=None, init=False, repr=False)
     _metrics: list[TestMetric] = field(default_factory=list)
     _artifacts: list[TestArtifact] = field(default_factory=list)
-    _cad: dict[tuple[str, str], trimesh.Trimesh] = field(
+    _measured: dict[tuple[str, str], trimesh.Trimesh] = field(
         default_factory=dict, init=False, repr=False
     )
     _kernel_cache: MeshCollisionKernel | None = field(default=None, init=False, repr=False)
@@ -1215,21 +1216,12 @@ class TestContext:
             )
         return self._record("check_model_valid", True)
 
-    def _baseline_cad(self) -> dict[tuple[str, str], trimesh.Trimesh]:
-        """Keep the native CAD meshes measured after authored tests for this compile only."""
+    def _baseline_meshes(self) -> dict[tuple[str, str], trimesh.Trimesh]:
+        """Share the geometry measured after authored tests for this compile only."""
         for part, name, geometry in self._selected_geometries(None, None):
-            if isinstance(geometry, MeshGeometry):
-                continue
-            from build123d.topology import Shape
-
-            if (
-                isinstance(geometry, Shape)
-                and getattr(geometry.tessellate, "__func__", None) is Shape.tessellate
-                and getattr(geometry.mesh, "__func__", None) is Shape.mesh
-                and getattr(geometry.faces, "__func__", None) is Shape.faces
-            ):
-                self._cad[part, name] = self._kernel()._local_mesh(geometry).mesh
-        return self._cad
+            if _standard_meshing(geometry):
+                self._measured[part, name] = self._kernel()._local_mesh(geometry).mesh
+        return self._measured
 
     def fail_if_mesh_unhealthy(
         self,
@@ -1243,7 +1235,9 @@ class TestContext:
         allowed_findings: list[str] = []
         for part_name, shape_name, geometry in self._selected_geometries(part, shape):
             # MeshGeometry must be checked raw, before vertex cleanup.
-            check = self._cad.get((part_name, shape_name), geometry)
+            check = geometry
+            if not isinstance(geometry, MeshGeometry):
+                check = self._measured.get((part_name, shape_name), geometry)
             report = analyze_mesh_health(check, tolerance=self.mesh_tolerance)
             for finding in report.findings:
                 line = (
@@ -1282,7 +1276,7 @@ class TestContext:
                     part.mass_properties,
                     [
                         (
-                            self._cad.get((part.name, shape.name))
+                            self._measured.get((part.name, shape.name))
                             or geometry_to_trimesh(shape.geometry, self.mesh_tolerance),
                             shape.material,
                         )
@@ -1785,6 +1779,24 @@ def _direction(vector: np.ndarray) -> str:
         if abs(abs(float(vector[index])) - 1.0) < 1e-6:
             return f"{'+' if vector[index] > 0 else '-'}{axis}"
     return "(" + ", ".join(f"{float(value):.3f}" for value in vector) + ")"
+
+
+def _standard_meshing(geometry: bodies.Geometry) -> bool:
+    """Custom converters may produce a different mesh on each call."""
+
+    def original(method: Callable[..., object], implementation: Callable[..., object]) -> bool:
+        return isinstance(method, MethodType) and method.__func__ is implementation
+
+    if isinstance(geometry, MeshGeometry):
+        return original(geometry.to_trimesh, MeshGeometry.to_trimesh)
+
+    from build123d.topology import Shape
+
+    return (
+        original(geometry.tessellate, Shape.tessellate)
+        and original(geometry.mesh, Shape.mesh)
+        and original(geometry.faces, Shape.faces)
+    )
 
 
 def _part_name(value: RigidBodyRef, *, field_name: str) -> str:

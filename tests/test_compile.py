@@ -648,11 +648,13 @@ def test_physics_export_reuses_only_the_current_post_test_mass(tmp_path, monkeyp
             f"""from articraft.sdk import BoxGeometry, MassProperties, RigidBodyAssembly, TestContext
 object_model = RigidBodyAssembly("weights")
 body = object_model.rigid_body("body", mass_properties=MassProperties(mass=1.0))
-body.add(BoxGeometry((0.2, 0.1, 0.05)), name="box")
+box = BoxGeometry((0.2, 0.1, 0.05))
+body.add(box, name="box")
 
 def run_tests():
     ctx = TestContext(object_model)
     ctx.fail_if_parts_have_no_mass()
+    box.translate(3, 0, 0)
     body.mass_properties = MassProperties(mass={mass})
     return ctx.report()
 """,
@@ -660,6 +662,7 @@ def run_tests():
         assert compile_run(run, physics_enabled=True)["status"] == "success"
         manifest = json.loads((run / "result/model.json").read_text())
         assert manifest["rigid_bodies"][0]["mass"]["kilograms"] == mass
+        assert manifest["rigid_bodies"][0]["mass"]["center_of_mass"] == pytest.approx([3, 0, 0])
 
     assert weights == [1.0, 2.0, 1.0, 4.0]
 

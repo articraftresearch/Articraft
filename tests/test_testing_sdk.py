@@ -951,11 +951,18 @@ def test_baseline_keeps_raw_mesh_defects_and_custom_tessellation() -> None:
     base.add(raw, name="unused")
     custom = Box(2, 2, 2)
     base.add(custom, name="custom")
+    mesh = BoxGeometry((1, 1, 1))
+    base.add(mesh, name="custom_mesh")
 
-    with patch.object(custom, "tessellate", wraps=custom.tessellate) as convert:
+    with (
+        patch.object(custom, "tessellate", wraps=custom.tessellate) as convert,
+        patch.object(mesh, "to_trimesh", wraps=mesh.to_trimesh),
+    ):
         ctx = TestContext(model)
         ctx.describe()
-        ctx._baseline_cad()
+        measured = ctx._baseline_meshes()
+        assert set(measured) == {("base", "unused")}
+        assert len(measured["base", "unused"].vertices) == 8
         assert not ctx.fail_if_mesh_unhealthy()
         assert convert.call_count == 2
     assert "unused_vertices" in ctx.report().failures[0].details

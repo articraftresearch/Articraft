@@ -88,10 +88,10 @@ class AssemblyExportResult:
 
 @dataclass
 class _SourceGeometry:
-    """One export, including any CAD and masses checked by the compiler."""
+    """One export, including any meshes and masses checked by the compiler."""
 
     tolerance: float = DEFAULT_MESH_TOLERANCE
-    cad: dict[tuple[str, str], trimesh.Trimesh] = field(default_factory=dict)
+    measured: dict[tuple[str, str], trimesh.Trimesh] = field(default_factory=dict)
     masses: dict[str, ResolvedMass] = field(default_factory=dict)
     triangles: dict[tuple[str, str], int] = field(default_factory=dict)
     bounds: list[np.ndarray] = field(default_factory=list)
@@ -99,7 +99,7 @@ class _SourceGeometry:
     def meshes(self, part: RigidBody, transform: np.ndarray) -> dict[str, trimesh.Trimesh]:
         meshes = {}
         for shape in part._iter_shapes():
-            mesh = self.cad.get((part.name, shape.name))
+            mesh = self.measured.get((part.name, shape.name))
             if mesh is None:
                 mesh = geometry_to_trimesh(shape.geometry, self.tolerance)
             meshes[shape.name] = mesh

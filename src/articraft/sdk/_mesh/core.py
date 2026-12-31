@@ -1651,7 +1651,7 @@ def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
     if mesh.vertices.size == 0 or mesh.faces.size == 0:
         raise ValidationError("geometry produced an empty mesh")
     if isinstance(geometry, MeshGeometry):
-        # Checks, export and previews each get a fresh mesh. Only skip identical cleanup.
+        # Skip cleanup on later conversions only if it left both arrays unchanged.
         vertices, faces = geometry._mesh_arrays()
         if np.array_equal(vertices, mesh.vertices) and np.array_equal(faces, mesh.faces):
             object.__setattr__(geometry, "_clean_at", trimesh.constants.tol.merge)

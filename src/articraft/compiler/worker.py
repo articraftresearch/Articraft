@@ -318,7 +318,7 @@ def _run_baseline_tests(
 
     with tracker.phase("measuring the model"):
         model_summary = ctx.describe()
-        source.cad = ctx._baseline_cad()
+        source.measured = ctx._baseline_meshes()
     with tracker.phase("checking mesh health"):
         ctx.fail_if_mesh_unhealthy()
     if physics_enabled:
