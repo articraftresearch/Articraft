@@ -906,6 +906,16 @@ def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> Non
     )
 
 
+def test_crossed_bars_connect_without_any_vertex_inside_the_other_bar() -> None:
+    model = RigidBodyAssembly("cross")
+    body = model.rigid_body("frame")
+    body.add(BoxGeometry((4.0, 0.2, 0.2)), name="rail")
+    body.add(BoxGeometry((0.2, 4.0, 0.4)), name="brace")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    assert kernel.disconnected_geometry_islands(contact_tol=0.0) == []
+
+
 def test_touching_caps_join_transitively_but_a_gap_keeps_its_nearest_surface() -> None:
     model = RigidBodyAssembly("caps")
     body = model.rigid_body("stack")

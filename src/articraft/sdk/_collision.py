@@ -8,6 +8,7 @@ from itertools import combinations, product
 from typing import TypeAlias
 
 import fcl
+import igl.predicates
 import numpy as np
 import trimesh
 from scipy import sparse
@@ -89,28 +90,6 @@ class _GeometryComponent:
     @cached_property
     def obj(self) -> object:
         return fcl.CollisionObject(self.local.fcl_model, fcl.Transform())
-
-    def near(self, bounds: Bounds, tol: float) -> object | None:
-        """Original triangles that reach the other component's expanded bounding box."""
-        mesh = self.local.mesh
-        vertices, faces = np.asarray(mesh.vertices), np.asarray(mesh.faces)
-        keep = np.ones(len(faces), dtype=bool)
-        for axis, (low, high, other_low, other_high) in enumerate(
-            zip(*self.local.bounds, *bounds, strict=True)
-        ):
-            values = vertices[:, axis]
-            if low < other_low - tol:
-                keep &= (values >= other_low - tol)[faces].any(axis=1)
-            if high > other_high + tol:
-                keep &= (values <= other_high + tol)[faces].any(axis=1)
-        # Reuse the full tree when the cut would retain most of the mesh.
-        if np.count_nonzero(keep) * 2 >= len(keep):
-            return self.obj
-        if not keep.any():
-            return None
-        used, local = np.unique(faces[keep], return_inverse=True)
-        piece = trimesh.Trimesh(vertices[used], local.reshape(-1, 3), process=False)
-        return fcl.CollisionObject(_mesh_to_bvh(piece), fcl.Transform())
 
 
 class MeshCollisionKernel:
@@ -386,22 +365,34 @@ class MeshCollisionKernel:
 
 
 def _surface_connected(components: tuple[_GeometryComponent, ...], tol: float) -> bool:
-    """Surface contacts can prove connectivity. Otherwise check full solids and nearest gaps."""
+    """Test crossings first. Only build distance trees for gaps between remaining groups."""
     groups = np.arange(len(components))
+    gaps: list[tuple[int, int]] = []
     for i, j in combinations(range(len(components)), 2):
-        a, b = components[i], components[j]
-        if groups[i] == groups[j] or _farther(a.local.bounds, b.local.bounds, tol):
+        a, b = components[i].local, components[j].local
+        if groups[i] == groups[j] or _farther(a.bounds, b.bounds, tol):
             continue
-        left = a.near(b.local.bounds, tol)
-        if left is None:
+        if _intersects(a.mesh, b.mesh):
+            groups[groups == groups[j]] = groups[i]
+        else:
+            gaps.append((i, j))
+    for i, j in gaps:
+        if groups[i] == groups[j]:
             continue
-        right = b.near(a.local.bounds, tol)
-        if right is None:
-            continue
-        collided, distance = _object_distance(left, right)
+        collided, distance = _object_distance(components[i].obj, components[j].obj)
         if collided or 0.0 <= distance <= tol:
             groups[groups == groups[j]] = groups[i]
     return bool((groups == groups[0]).all())
+
+
+def _intersects(a: trimesh.Trimesh, b: trimesh.Trimesh) -> bool:
+    # libigl builds the search tree on the first mesh.
+    if len(a.faces) > len(b.faces):
+        a, b = b, a
+    hit, _, _ = igl.predicates.find_intersections(
+        a.vertices, a.faces, b.vertices, b.faces, first_only=True
+    )
+    return hit
 
 
 def _component_connectivity(
