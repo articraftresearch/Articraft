@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations, pairwise
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, ClassVar, SupportsIndex, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, SupportsIndex, TypeAlias, TypeVar, cast
 
 import manifold3d
 import numpy as np
@@ -486,24 +486,15 @@ class MeshGeometry:
         return watertight
 
     def copy(self) -> MeshGeometry:
-        vertices, faces = self._mesh_arrays()
-        copied = MeshGeometry.__new__(MeshGeometry)
-        object.__setattr__(copied, "_revision", 0)
-        object.__setattr__(copied, "_array_cache", None)
-        watertight = None if self._watertight_cache is None else (0, self._watertight_cache[1])
-        object.__setattr__(copied, "_watertight_cache", watertight)
-        object.__setattr__(copied, "normal_crease_angle", self.normal_crease_angle)
-        object.__setattr__(
-            copied,
-            "vertices",
-            _RevisionList(self.vertices, changed=copied._mark_changed),
-        )
-        object.__setattr__(
-            copied,
-            "faces",
-            _RevisionList(self.faces, changed=copied._mark_changed),
-        )
-        copied._store_array_cache(vertices.copy(), faces.copy())
+        self._mesh_arrays()
+        return self.__copy__()
+
+    def __copy__(self) -> Self:
+        # Arrays are read-only. Each editable list must invalidate its own mesh.
+        copied = object.__new__(type(self))
+        copied.__dict__.update(self.__dict__)
+        for name, rows in (("vertices", self.vertices), ("faces", self.faces)):
+            object.__setattr__(copied, name, _RevisionList(rows, changed=copied._mark_changed))
         return copied
 
     def set_normal_crease(self, angle: float) -> MeshGeometry:

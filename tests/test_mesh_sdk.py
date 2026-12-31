@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -101,6 +102,18 @@ def test_mesh_geometry_rotation_round_trip_and_obj_output() -> None:
     assert round_trip.bounds[0] == pytest.approx(source.bounds[0])
     assert round_trip.bounds[1] == pytest.approx(source.bounds[1])
     assert round_trip.to_obj().startswith("o mesh\nv ")
+
+
+def test_copied_mesh_keeps_its_edits_through_a_transform() -> None:
+    source = BoxGeometry((1, 1, 1))
+    mesh = copy(source)
+    mesh.vertices[0] = (2, 0, 0)
+    mesh.faces[0] = (0, 2, 1)
+
+    moved = mesh.translate(1, 0, 0).to_trimesh()
+    np.testing.assert_array_equal(moved.vertices[0], (3, 0, 0))
+    np.testing.assert_array_equal(moved.faces[0], (0, 2, 1))
+    assert source.bounds[1] == pytest.approx((0.5, 0.5, 0.5))
 
 
 def test_moved_vertices_stay_editable_and_mirroring_reverses_winding() -> None:
