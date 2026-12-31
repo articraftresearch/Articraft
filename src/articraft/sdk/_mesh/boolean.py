@@ -41,9 +41,7 @@ def _from_manifold(manifold: manifold3d.Manifold) -> MeshGeometry:
     if manifold.is_empty():
         return MeshGeometry()
     mesh = manifold.to_mesh()
-    vertices = np.asarray(mesh.vert_properties, dtype=np.float64)
-    faces = np.asarray(mesh.tri_verts, dtype=np.int64)
-    return MeshGeometry._from_arrays(vertices, faces)
+    return MeshGeometry(mesh.vert_properties, mesh.tri_verts)
 
 
 def boolean_union(a: MeshGeometry, b: MeshGeometry) -> MeshGeometry:

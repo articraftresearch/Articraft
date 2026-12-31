@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -649,9 +650,34 @@ def test_cad_face_order_winding_and_coordinates_match_build123d() -> None:
     assert faces == winding
 
 
-def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
+def test_invalid_mesh_rows_cannot_silently_become_an_empty_mesh() -> None:
+    with pytest.raises(ValidationError, match="vertices"):
+        MeshGeometry(np.array([["a", "b", "c"]]))
+    with pytest.raises(ValidationError, match="faces"):
+        MeshGeometry(faces=[[0, 1, 2], [0, 1]])
+
+
+def test_dataclass_subclass_keeps_tracking_edits() -> None:
+    @dataclass
+    class NamedMesh(MeshGeometry):
+        name: str = "part"
+
+    mesh = NamedMesh()
+    mesh.vertices.extend([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+    mesh.faces.append((0, 1, 2))
+    assert mesh.to_trimesh().bounds[1, 2] == 0.0
+    mesh.vertices[1] = (1.0, 0.0, 2.0)
+    assert mesh.to_trimesh().bounds[1, 2] == 2.0
+
+
+@pytest.mark.parametrize("from_arrays", [False, True])
+def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays(from_arrays: bool) -> None:
     source = BoxGeometry((0.5, 0.6, 0.7)).to_trimesh()
-    geometry = MeshGeometry.from_trimesh(source)
+    geometry = (
+        MeshGeometry(source.vertices, source.faces)
+        if from_arrays
+        else MeshGeometry.from_trimesh(source)
+    )
     original = geometry.to_trimesh()
     source.vertices[:] += 2.0
     source.faces[0] = source.faces[1]
@@ -662,6 +688,8 @@ def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
     assert type(geometry.faces[0][0]) is int
     np.testing.assert_array_equal(geometry.vertices, original.vertices)
     np.testing.assert_array_equal(geometry.faces, original.faces)
+    np.testing.assert_array_equal(geometry.to_trimesh().vertices, original.vertices)
+    np.testing.assert_array_equal(geometry.to_trimesh().faces, original.faces)
     geometry.vertices[0] = (0.1, 0.2, 0.3)
     geometry.faces[0] = geometry.faces[2]
     updated = geometry.to_trimesh()
