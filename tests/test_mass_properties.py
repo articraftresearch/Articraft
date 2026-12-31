@@ -35,8 +35,8 @@ def test_material_carries_every_physical_property() -> None:
     assert Material.HARDWOOD.restitution is not None
     assert 0.0 <= Material.HARDWOOD.restitution <= 1.0
     # One material also carries how it looks.
-    assert Material.STEEL.metallic == 1.0
-    assert Material.RUBBER.metallic == 0.0
+    assert Material.STEEL.look.metallic == 1.0
+    assert Material.RUBBER.look.metallic == 0.0
 
 
 def test_mass_properties_reject_conflicting_values() -> None:

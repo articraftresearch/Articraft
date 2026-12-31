@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from articraft.sdk.bodies import RigidBody
     from articraft.sdk.errors import FailureKind, LoopClosureError, SDKError, ValidationError
     from articraft.sdk.frames import WORLD, BodyFrame, JointFrame
+    from articraft.sdk.look import Look
     from articraft.sdk.mass import MassProperties
     from articraft.sdk.materials import Material
     from articraft.sdk.physics import EARTH_GRAVITY, BodyState, PhysicsScene
@@ -160,6 +161,7 @@ _HOMES = {
         "BodyFrame",
         "JointFrame",
     ),
+    "articraft.sdk.look": ("Look",),
     "articraft.sdk.mass": ("MassProperties",),
     "articraft.sdk.materials": ("Material",),
     "articraft.sdk.physics": (
@@ -239,6 +241,7 @@ __all__ = [
     "LatheGeometry",
     "LineOverlay",
     "LoftGeometry",
+    "Look",
     "LoopClosureError",
     "MassProperties",
     "Material",

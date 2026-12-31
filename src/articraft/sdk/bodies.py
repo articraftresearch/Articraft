@@ -10,8 +10,9 @@ from articraft.sdk._mesh.core import MeshGeometry
 from articraft.sdk._values import _as_identifier, _as_name
 from articraft.sdk.errors import ValidationError
 from articraft.sdk.frames import BodyFrame, _as_joint_frame
+from articraft.sdk.look import Color, Look, _as_color
 from articraft.sdk.mass import MassProperties
-from articraft.sdk.materials import Color, Material, _as_color, _as_material
+from articraft.sdk.materials import Material, _as_material
 from articraft.sdk.physics import BodyState
 from articraft.sdk.textures import TextureLayer, UVMap
 
@@ -37,27 +38,28 @@ class _ShapeData:
     name: str
     geometry: sdk.bodies.Geometry
     material: Material | None
-    coating: Material | None
+    coating: Material | Look | None
     tint: Color | None
     textures: tuple[TextureLayer, ...] = ()
 
     @property
     def surface_material(self) -> Material | None:
-        return self.coating if self.coating is not None else self.material
+        """What touches: the skin, else what the shape is made of."""
+        return self.coating if isinstance(self.coating, Material) else self.material
 
     @property
-    def display_material(self) -> Material | None:
+    def look(self) -> Look | None:
         surface = self.surface_material
-        if surface is None:
-            if self.tint is None:
-                return None
-            return Material(name="color", density=1.0, base_color=self.tint)
-        return surface if self.tint is None else surface.but(color=self.tint)
+        look = None if surface is None else surface.look
+        if isinstance(self.coating, Look):
+            look = self.coating
+        if self.tint is None:
+            return look
+        return (look or Look()).but(color=self.tint)
 
     @property
     def color(self) -> Color | None:
-        display = self.display_material
-        return None if display is None else display.base_color
+        return None if self.look is None else self.look.rgba
 
 
 @dataclass(eq=False)
@@ -87,10 +89,14 @@ class RigidBody:
         *,
         name: str,
         material: Material | None = None,
-        coating: Material | None = None,
+        coating: Material | Look | None = None,
         color: Sequence[float] | None = None,
     ) -> sdk.bodies.Geometry:
-        """Add named geometry in this rigid body's local frame."""
+        """Add named geometry in this rigid body's local frame.
+
+        ``coating`` is what covers it: a ``Look`` is paint and changes nothing else, a
+        ``Material`` is a skin and grips as itself too. Neither changes the mass.
+        """
 
         shape_name = _as_name(name, field_name=f"shape name on rigid body {self.name!r}")
         if shape_name in self._shapes:
@@ -112,7 +118,7 @@ class RigidBody:
             coating=(
                 None
                 if coating is None
-                else _as_material(
+                else _as_coating(
                     coating,
                     field_name=f"rigid body {self.name!r} shape {shape_name!r} coating",
                 )
@@ -140,7 +146,7 @@ class RigidBody:
         """Layer an image over a named shape. UVs outside [0,1] clip unless repeat is set."""
         self.shape(shape)
         entry = self._shapes[shape]
-        if entry.display_material is None:
+        if entry.look is None:
             raise ValidationError(
                 f"{self.name}/{shape} needs material= or color= under its texture"
             )
@@ -201,13 +207,17 @@ class RigidBody:
                     field_name=f"rigid body {self.name!r} shape {name!r} material",
                 )
             if entry.coating is not None:
-                _as_material(
+                _as_coating(
                     entry.coating,
                     field_name=f"rigid body {self.name!r} shape {name!r} coating",
                 )
 
 
 RigidBodyRef: TypeAlias = str | RigidBody
+
+
+def _as_coating(value: object, *, field_name: str) -> Material | Look:
+    return value if isinstance(value, Look) else _as_material(value, field_name=field_name)
 
 
 def _validate_geometry(shape: object, *, context: str) -> None:

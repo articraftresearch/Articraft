@@ -57,6 +57,29 @@ contact values.
 
 Use a library material when possible. The manifest records the library source.
 
+## Paint a shape
+
+A `Look` is how a surface responds to light. It has no density and no friction. Use one as a
+coating for paint:
+
+```python
+from articraft.sdk import Look
+
+GREEN_PAINT = Look(color=(0.1, 0.3, 0.2), roughness=0.4)
+door.add(panel, name="panel", material=Material.STEEL, coating=GREEN_PAINT)
+```
+
+The panel keeps the mass and friction of steel. A `Material` as a coating is a skin, such as a
+rubber grip on a steel bar. It supplies friction as well as the look.
+
+Each material has a `look`. `Material.but(...)` can change it, or you can set it on a new one:
+
+```python
+BRASS = Material(name="brass", density=8500.0, look=Look(color=(0.8, 0.6, 0.3), metallic=1.0))
+```
+
+`Look` accepts `color`, `metallic`, `roughness`, `emissive` and `texture`.
+
 ## Use multiple materials in one body
 
 Material belongs to a shape, so one body can contain several materials:
@@ -156,8 +179,8 @@ attributes:
 - `physics:diagonalInertia`.
 - `physics:principalAxes`.
 
-The exporter applies `UsdPhysics.MaterialAPI` to each collider with contact values. A coating
-replaces the surface material, but it does not replace core density.
+The exporter applies `UsdPhysics.MaterialAPI` to each collider with contact values. A
+`Material` coating supplies those values. A `Look` coating does not. Neither one changes mass.
 
 Friction belongs to each shape. For example, rubber feet can provide friction for a steel
 frame.

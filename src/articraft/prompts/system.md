@@ -154,8 +154,10 @@ made of with `material=Material.STEEL` (or `ALUMINUM`, `ABS_PLASTIC`, `GLASS`,
 contact, and how it looks. Different shapes on one body may be different
 materials. Use `coating=Material.RUBBER` when the outside is a different
 material from the inside -- a rubber grip on a steel bar is heavy like steel and
-grippy like rubber. Add `color=` to tint one shape. For anything more, derive a
-variant with `Material.STEEL.but(roughness=0.75)` and give it a name to reuse.
+grippy like rubber. Use `coating=Look(color=(0.1, 0.3, 0.2), roughness=0.4)` for
+paint, which changes only how the surface looks. Add `color=` to tint one shape.
+For anything more, derive a variant with `Material.STEEL.but(roughness=0.75)` and
+give it a name to reuse.
 Build a new one only when the library has nothing close: `Material(name="ceramic",
 density=2400.0)`. Never encode material semantics in the shape name.
 Use `body.shape(name)` when a named shape is needed later. Do not invent a
