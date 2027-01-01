@@ -51,11 +51,30 @@ class CollisionQuery:
 
 
 @dataclass(frozen=True)
+class _Surface:
+    """One mesh in one pose. Build the solid only for a possible overlap."""
+
+    mesh: trimesh.Trimesh
+
+    @cached_property
+    def bounds(self) -> Bounds:
+        return _points_bounds(self.mesh.vertices)
+
+    @cached_property
+    def solid(self) -> manifold3d.Manifold:
+        return manifold3d.Manifold(
+            manifold3d.Mesh(
+                np.asarray(self.mesh.vertices, dtype=np.float32),
+                np.asarray(self.mesh.faces, dtype=np.uint32),
+            )
+        )
+
+
+@dataclass(frozen=True)
 class _CollisionEntry:
     part_name: str
     shape_name: str
-    bounds: Bounds
-    world_mesh: trimesh.Trimesh
+    world: _Surface
     transformed: Callable[[], object] | None = None
 
     @cached_property
@@ -63,7 +82,7 @@ class _CollisionEntry:
         # Assemblies share a local tree across poses.
         if self.transformed is not None:
             return self.transformed()
-        return fcl.CollisionObject(_mesh_to_bvh(self.world_mesh), fcl.Transform())
+        return fcl.CollisionObject(_mesh_to_bvh(self.world.mesh), fcl.Transform())
 
 
 def mesh_overlaps(
@@ -85,12 +104,7 @@ def mesh_overlaps(
             if len(mesh.faces) == 0 or not np.isfinite(mesh.vertices).all():
                 raise ValidationError(f"{part} mesh {index} needs faces and finite vertices")
     entries = [
-        _CollisionEntry(
-            part_name=part,
-            shape_name=str(index),
-            bounds=_points_bounds(mesh.vertices),
-            world_mesh=mesh,
-        )
+        _CollisionEntry(part, str(index), _Surface(mesh))
         for part, part_meshes in meshes.items()
         for index, mesh in enumerate(part_meshes)
     ]
@@ -118,7 +132,7 @@ def _meaningful_overlaps(
         for entry_b in entries[index + 1 :]:
             if entry_a.part_name == entry_b.part_name:
                 continue
-            overlap_depth = _bounds_overlap_depth(entry_a.bounds, entry_b.bounds)
+            overlap_depth = _bounds_overlap_depth(entry_a.world.bounds, entry_b.world.bounds)
             overlap_volume = math.prod(overlap_depth)
             if not all(depth > overlap_tol for depth in overlap_depth):
                 continue
@@ -127,7 +141,7 @@ def _meaningful_overlaps(
             query = _collide_entries(entry_a, entry_b, max_contacts=max_contacts)
             if not query.collided:
                 continue
-            solid_intersection = _mesh_intersection_volume(entry_a.world_mesh, entry_b.world_mesh)
+            solid_intersection = _mesh_intersection_volume(entry_a.world, entry_b.world)
             if solid_intersection is not None:
                 if solid_intersection <= overlap_volume_tol:
                     continue
@@ -152,13 +166,13 @@ def _collide_entries(
     )
     result = fcl.CollisionResult()
     collided = int(fcl.collide(entry_a.obj, entry_b.obj, request, result)) > 0
-    overlap_depth = _bounds_overlap_depth(entry_a.bounds, entry_b.bounds)
+    overlap_depth = _bounds_overlap_depth(entry_a.world.bounds, entry_b.world.bounds)
     if not collided and all(depth > 0.0 for depth in overlap_depth):
-        solid_intersection = _mesh_intersection_volume(entry_a.world_mesh, entry_b.world_mesh)
+        solid_intersection = _mesh_intersection_volume(entry_a.world, entry_b.world)
         if solid_intersection is not None:
             collided = solid_intersection > 0.0
         else:
-            collided = _open_mesh_buried(entry_a.world_mesh, entry_b.world_mesh)
+            collided = _open_mesh_buried(entry_a.world.mesh, entry_b.world.mesh)
     contacts = tuple(_contact_info(contact) for contact in getattr(result, "contacts", []) or [])
     return CollisionQuery(
         part_a=entry_a.part_name,
@@ -201,31 +215,16 @@ def _open_mesh_buried(mesh_a: trimesh.Trimesh, mesh_b: trimesh.Trimesh) -> bool:
     return False
 
 
-def _mesh_intersection_volume(
-    mesh_a: trimesh.Trimesh,
-    mesh_b: trimesh.Trimesh,
-) -> float | None:
-    if not mesh_a.is_watertight or not mesh_b.is_watertight:
+def _mesh_intersection_volume(a: _Surface, b: _Surface) -> float | None:
+    if not a.mesh.is_watertight or not b.mesh.is_watertight:
         return None
     try:
-        manifold_a = manifold3d.Manifold(
-            manifold3d.Mesh(
-                np.asarray(mesh_a.vertices, dtype=np.float32),
-                np.asarray(mesh_a.faces, dtype=np.uint32),
-            )
-        )
-        manifold_b = manifold3d.Manifold(
-            manifold3d.Mesh(
-                np.asarray(mesh_b.vertices, dtype=np.float32),
-                np.asarray(mesh_b.faces, dtype=np.uint32),
-            )
-        )
         if (
-            manifold_a.status() != manifold3d.Error.NoError
-            or manifold_b.status() != manifold3d.Error.NoError
+            a.solid.status() != manifold3d.Error.NoError
+            or b.solid.status() != manifold3d.Error.NoError
         ):
             return None
-        intersection = manifold_a ^ manifold_b
+        intersection = a.solid ^ b.solid
         if intersection.status() != manifold3d.Error.NoError or intersection.is_empty():
             return 0.0
         return abs(float(intersection.volume()))

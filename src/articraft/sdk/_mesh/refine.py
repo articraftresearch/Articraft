@@ -77,7 +77,7 @@ def refine_mesh(
             return_index=False,
         ),
     )
-    return MeshGeometry._from_arrays(refined_vertices, refined_faces)
+    return MeshGeometry(refined_vertices, refined_faces)
 
 
 def subdivide_mesh(
@@ -110,7 +110,7 @@ def subdivide_mesh(
                 "tuple[np.ndarray, np.ndarray]",
                 trimesh.remesh.subdivide(vertices, faces, return_index=False),
             )
-    return MeshGeometry._from_arrays(vertices, faces)
+    return MeshGeometry(vertices, faces)
 
 
 def smooth_mesh(

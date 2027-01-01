@@ -5,11 +5,12 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations, pairwise
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, ClassVar, SupportsIndex, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, SupportsIndex, TypeAlias, TypeVar, cast
 
 import manifold3d
 import numpy as np
 import trimesh
+from numpy.typing import NDArray
 from scipy.interpolate import CubicHermiteSpline  # pyright: ignore[reportMissingTypeStubs]
 
 from articraft.sdk.errors import ValidationError
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 Vec2: TypeAlias = tuple[float, float]
 Vec3: TypeAlias = tuple[float, float, float]
 Face: TypeAlias = tuple[int, int, int]
+_Vertices: TypeAlias = Sequence[Sequence[float]] | NDArray[np.generic]
+_Faces: TypeAlias = Sequence[Sequence[int]] | NDArray[np.generic]
 
 _EPS = 1e-10
 _Point = TypeVar("_Point", Vec2, Vec3)
@@ -29,11 +32,11 @@ _Point = TypeVar("_Point", Vec2, Vec3)
 class _RevisionList(list[Any]):
     def __init__(
         self,
-        values: Iterable[Any],
+        values: Iterable[tuple[float, ...]],
         *,
         changed: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(_as_tuple(value) for value in values)
+        super().__init__(values)
         self._changed = changed or _ignore_change
 
     def __setitem__(self, key: SupportsIndex | slice, value: Any) -> None:
@@ -104,13 +107,13 @@ def _ignore_change() -> None:
     pass
 
 
-def _vertex_array(vertices: Sequence[Sequence[float]]) -> np.ndarray:
-    if not vertices:
+def _vertex_array(vertices: _Vertices) -> NDArray[np.float64]:
+    if len(vertices) == 0:
         return np.empty((0, 3), dtype=np.float64)
     try:
-        values = np.asarray(vertices, dtype=np.float64)
-    except (TypeError, ValueError):
-        values = np.empty((0, 3), dtype=np.float64)
+        values = np.array(vertices, dtype=np.float64, order="C")
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("vertices must contain 3 finite values") from exc
     if values.ndim != 2 or values.shape[1] != 3:
         for index, vertex in enumerate(vertices):
             try:
@@ -123,16 +126,16 @@ def _vertex_array(vertices: Sequence[Sequence[float]]) -> np.ndarray:
     invalid = np.flatnonzero(~np.isfinite(values).all(axis=1))
     if len(invalid):
         raise ValidationError(f"vertices[{int(invalid[0])}] must contain 3 finite values")
-    return np.ascontiguousarray(values, dtype=np.float64)
+    return values
 
 
-def _face_array(faces: Sequence[Sequence[int]], vertex_count: int) -> np.ndarray:
-    if not faces:
+def _face_array(faces: _Faces, vertex_count: int) -> NDArray[np.int64]:
+    if len(faces) == 0:
         return np.empty((0, 3), dtype=np.int64)
     try:
-        raw = np.asarray(faces)
-    except (TypeError, ValueError):
-        raw = np.empty((0, 3), dtype=np.int64)
+        raw = np.array(faces, order="C")
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("faces must contain exactly 3 indices") from exc
     if raw.ndim != 2 or raw.shape[1] != 3:
         for index, face in enumerate(faces):
             try:
@@ -162,9 +165,8 @@ def _face_array(faces: Sequence[Sequence[int]], vertex_count: int) -> np.ndarray
 
 
 def _validated_mesh_arrays(
-    vertices: Sequence[Sequence[float]],
-    faces: Sequence[Sequence[int]],
-) -> tuple[np.ndarray, np.ndarray]:
+    vertices: _Vertices, faces: _Faces
+) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
     vertex_values = _vertex_array(vertices)
     return vertex_values, _face_array(faces, len(vertex_values))
 
@@ -360,6 +362,17 @@ class MeshGeometry:
     _watertight_cache: ClassVar[tuple[int, bool] | None] = None
     _clean_at: ClassVar[float | None] = None
 
+    def __init__(
+        self,
+        vertices: _Vertices = (),
+        faces: _Faces = (),
+        normal_crease_angle: float | None = None,
+    ) -> None:
+        object.__setattr__(self, "vertices", vertices)
+        object.__setattr__(self, "faces", faces)
+        self.normal_crease_angle = normal_crease_angle
+        self.__post_init__()
+
     def __post_init__(self) -> None:
         vertices, faces = _validated_mesh_arrays(self.vertices, self.faces)
         crease = self.normal_crease_angle
@@ -372,24 +385,21 @@ class MeshGeometry:
         object.__setattr__(self, "_array_cache", None)
         object.__setattr__(self, "_watertight_cache", None)
         object.__setattr__(self, "_clean_at", None)
-        object.__setattr__(
-            self,
-            "vertices",
-            _RevisionList(vertices.tolist(), changed=self._mark_changed),
-        )
-        object.__setattr__(
-            self,
-            "faces",
-            _RevisionList(faces.tolist(), changed=self._mark_changed),
-        )
+        object.__setattr__(self, "vertices", self._rows(vertices))
+        object.__setattr__(self, "faces", self._rows(faces))
         self._store_array_cache(vertices, faces)
+
+    def _rows(self, values: NDArray[np.float64] | NDArray[np.int64]) -> _RevisionList:
+        """Pack columns directly into triples without a temporary list per row."""
+        x, y, z = values.T.tolist()
+        return _RevisionList(zip(x, y, z, strict=True), changed=self._mark_changed)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in {"vertices", "faces"} and "_array_cache" in self.__dict__:
             object.__setattr__(
                 self,
                 name,
-                _RevisionList(value, changed=self._mark_changed),
+                _RevisionList(map(_as_tuple, value), changed=self._mark_changed),
             )
             self._mark_changed()
             return
@@ -437,21 +447,7 @@ class MeshGeometry:
         if process:
             mesh = mesh.copy()
             mesh.process(validate=True)
-        return cls._from_arrays(mesh.vertices, mesh.faces, normal_crease_angle=normal_crease_angle)
-
-    @classmethod
-    def _from_arrays(
-        cls,
-        vertices: np.ndarray,
-        faces: np.ndarray,
-        *,
-        normal_crease_angle: float | None = None,
-    ) -> MeshGeometry:
-        return cls(
-            vertices=vertices.tolist(),
-            faces=faces.tolist(),
-            normal_crease_angle=normal_crease_angle,
-        )
+        return cls(mesh.vertices, mesh.faces, normal_crease_angle=normal_crease_angle)
 
     def to_trimesh(self, *, process: bool = False) -> trimesh.Trimesh:
         vertices, faces = self._mesh_arrays()
@@ -490,24 +486,15 @@ class MeshGeometry:
         return watertight
 
     def copy(self) -> MeshGeometry:
-        vertices, faces = self._mesh_arrays()
-        copied = MeshGeometry.__new__(MeshGeometry)
-        object.__setattr__(copied, "_revision", 0)
-        object.__setattr__(copied, "_array_cache", None)
-        watertight = None if self._watertight_cache is None else (0, self._watertight_cache[1])
-        object.__setattr__(copied, "_watertight_cache", watertight)
-        object.__setattr__(copied, "normal_crease_angle", self.normal_crease_angle)
-        object.__setattr__(
-            copied,
-            "vertices",
-            _RevisionList(self.vertices, changed=copied._mark_changed),
-        )
-        object.__setattr__(
-            copied,
-            "faces",
-            _RevisionList(self.faces, changed=copied._mark_changed),
-        )
-        copied._store_array_cache(vertices.copy(), faces.copy())
+        self._mesh_arrays()
+        return self.__copy__()
+
+    def __copy__(self) -> Self:
+        # Arrays are read-only. Each editable list must invalidate its own mesh.
+        copied = object.__new__(type(self))
+        copied.__dict__.update(self.__dict__)
+        for name, rows in (("vertices", self.vertices), ("faces", self.faces)):
+            object.__setattr__(copied, name, _RevisionList(rows, changed=copied._mark_changed))
         return copied
 
     def set_normal_crease(self, angle: float) -> MeshGeometry:
@@ -553,9 +540,21 @@ class MeshGeometry:
         self.faces.extend((a + offset, b + offset, c + offset) for a, b, c in other.faces)
         return self
 
+    def _positions(self) -> NDArray[np.float64]:
+        # Faces can be incomplete while editing the mesh.
+        return self._array_cache[1] if self._array_cache else _vertex_array(self.vertices)
+
+    def _move_vertices(self, points: NDArray[np.float64]) -> None:
+        """Moving vertices preserves their count and the validated face indices."""
+        cached = self._array_cache
+        object.__setattr__(self, "vertices", self._rows(points))
+        self._mark_changed()
+        if cached and np.isfinite(points).all():
+            self._store_array_cache(np.ascontiguousarray(points), cached[2])
+
     def translate(self, dx: float, dy: float, dz: float) -> MeshGeometry:
         delta = _vec3((dx, dy, dz), name="translation")
-        self.vertices = [_v_add(vertex, delta) for vertex in self.vertices]
+        self._move_vertices(self._positions() + delta)
         return self
 
     def scale(self, sx: float, sy: float | None = None, sz: float | None = None) -> MeshGeometry:
@@ -564,10 +563,7 @@ class MeshGeometry:
             raise ValueError("scale values must be finite")
         if any(abs(value) <= _EPS for value in values):
             raise ValueError("scale values must be non-zero")
-        self.vertices = [
-            (vertex[0] * values[0], vertex[1] * values[1], vertex[2] * values[2])
-            for vertex in self.vertices
-        ]
+        self._move_vertices(self._positions() * values)
         if values[0] * values[1] * values[2] < 0.0:
             self.faces = [(a, c, b) for a, b, c in self.faces]
         return self
@@ -585,10 +581,7 @@ class MeshGeometry:
         if not math.isfinite(angle):
             raise ValueError("angle must be finite")
         matrix = trimesh.transformations.rotation_matrix(angle, direction, point=pivot)
-        self.vertices = [
-            (float(x), float(y), float(z))
-            for x, y, z in trimesh.transform_points(self._mesh_arrays()[0], matrix)
-        ]
+        self._move_vertices(trimesh.transform_points(self._mesh_arrays()[0], matrix))
         return self
 
     def rotate_x(self, angle: float) -> MeshGeometry:
@@ -608,10 +601,10 @@ class MeshGeometry:
         return "\n".join([*lines, ""])
 
 
-def _from_created(mesh: trimesh.Trimesh) -> MeshGeometry:
+def _clean(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     mesh.remove_unreferenced_vertices()
     mesh.fix_normals(multibody=True)
-    return MeshGeometry.from_trimesh(mesh)
+    return mesh
 
 
 class BoxGeometry(MeshGeometry):
@@ -619,7 +612,7 @@ class BoxGeometry(MeshGeometry):
         dimensions = _vec3(size, name="size")
         if any(value <= 0.0 for value in dimensions):
             raise ValueError("box size values must be positive")
-        created = _from_created(trimesh.creation.box(extents=dimensions))
+        created = _clean(trimesh.creation.box(extents=dimensions))
         super().__init__(created.vertices, created.faces)
 
 
@@ -648,8 +641,7 @@ class RoundedBoxGeometry(MeshGeometry):
         steps = math.ceil(
             max(8, math.pi / (2 * angular_tolerance), 0.5 * math.sqrt(radius / error))
         )
-        vertices, faces = _rounded_box(dimensions, radius, steps)
-        super().__init__(vertices.tolist(), faces.tolist())
+        super().__init__(*_rounded_box(dimensions, radius, steps))
 
 
 def _rounded_box(size: Vec3, radius: float, steps: int) -> tuple[np.ndarray, np.ndarray]:
@@ -699,8 +691,8 @@ class CylinderGeometry(MeshGeometry):
         created = trimesh.creation.cylinder(radius=radius, height=height, sections=sections)
         if not closed:
             created.update_faces(np.abs(created.face_normals[:, 2]) < 0.999)
-        converted = _from_created(created)
-        super().__init__(converted.vertices, converted.faces)
+        _clean(created)
+        super().__init__(created.vertices, created.faces)
 
 
 class ConeGeometry(MeshGeometry):
@@ -715,8 +707,8 @@ class ConeGeometry(MeshGeometry):
         created.apply_translation((0.0, 0.0, -height * 0.5))
         if not closed:
             created.update_faces(np.abs(created.face_normals[:, 2]) < 0.999)
-        converted = _from_created(created)
-        super().__init__(converted.vertices, converted.faces)
+        _clean(created)
+        super().__init__(created.vertices, created.faces)
 
 
 class SphereGeometry(MeshGeometry):
@@ -725,7 +717,7 @@ class SphereGeometry(MeshGeometry):
         if radius <= 0.0:
             raise ValueError("sphere radius must be positive")
         count = (max(8, int(width_segments)), max(4, int(height_segments)))
-        created = _from_created(trimesh.creation.uv_sphere(radius=radius, count=count))
+        created = _clean(trimesh.creation.uv_sphere(radius=radius, count=count))
         super().__init__(created.vertices, created.faces)
 
 
@@ -830,8 +822,8 @@ class DomeGeometry(MeshGeometry):
             profile = np.vstack((profile, (0.0, 0.0)))
         created = trimesh.creation.revolve(profile, sections=radial_segments, cap=False)
         created.apply_scale((1.0, radii[1] / radii[0], 1.0))
-        converted = _from_created(created)
-        super().__init__(converted.vertices, converted.faces)
+        _clean(created)
+        super().__init__(created.vertices, created.faces)
 
 
 class CapsuleGeometry(MeshGeometry):
@@ -859,8 +851,8 @@ class CapsuleGeometry(MeshGeometry):
             radius=radius,
             count=(max(8, int(radial_segments)), max(4, int(height_segments))),
         )
-        converted = _from_created(created)
-        super().__init__(converted.vertices, converted.faces)
+        _clean(created)
+        super().__init__(created.vertices, created.faces)
 
 
 class TorusGeometry(MeshGeometry):
@@ -875,7 +867,7 @@ class TorusGeometry(MeshGeometry):
         radius, tube = float(radius), float(tube)
         if radius <= 0.0 or tube <= 0.0:
             raise ValueError("torus radius and tube must be positive")
-        created = _from_created(
+        created = _clean(
             trimesh.creation.torus(
                 major_radius=radius,
                 minor_radius=tube,
@@ -1054,8 +1046,9 @@ class LatheGeometry(MeshGeometry):
             created.apply_transform(
                 trimesh.transformations.rotation_matrix(-math.pi / 2.0, (1.0, 0.0, 0.0))
             )
-        converted = _from_created(created) if closed else MeshGeometry.from_trimesh(created)
-        super().__init__(converted.vertices, converted.faces)
+        if closed:
+            _clean(created)
+        super().__init__(created.vertices, created.faces)
 
 
 def _interpolate_loft_span(
@@ -1625,7 +1618,7 @@ def build123d_to_mesh(
         raise ValidationError("build123d shape tessellated to an empty mesh")
     points, triangles = _validated_mesh_arrays(vertices, faces)
     mesh = trimesh.Trimesh(vertices=points, faces=triangles, process=True, validate=True)
-    return _from_created(mesh)
+    return MeshGeometry.from_trimesh(_clean(mesh))
 
 
 def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
@@ -1655,7 +1648,7 @@ def geometry_to_trimesh(geometry: object, tolerance: float) -> trimesh.Trimesh:
     if mesh.vertices.size == 0 or mesh.faces.size == 0:
         raise ValidationError("geometry produced an empty mesh")
     if isinstance(geometry, MeshGeometry):
-        # Checks, export and previews each get a fresh mesh. Only skip identical cleanup.
+        # Skip cleanup on later conversions only if it left both arrays unchanged.
         vertices, faces = geometry._mesh_arrays()
         if np.array_equal(vertices, mesh.vertices) and np.array_equal(faces, mesh.faces):
             object.__setattr__(geometry, "_clean_at", trimesh.constants.tol.merge)

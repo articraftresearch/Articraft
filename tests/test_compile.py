@@ -184,7 +184,7 @@ def run_tests() -> TestReport:
     assert env.compile_path(run_dir)["status"] == "success"
 
 
-def test_compile_worker_runs_from_run_dir_without_api_credentials(monkeypatch, tmp_path) -> None:
+def test_compile_worker_isolates_credentials_and_native_output(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
     monkeypatch.setenv("EXAMPLE_API_KEY", "example-secret")
     monkeypatch.setenv("VISIBLE_SETTING", "visible")
@@ -198,6 +198,7 @@ from pathlib import Path
 from build123d import Box
 from articraft.sdk import RigidBodyAssembly, TestContext, TestReport
 
+os.write(1, b"native CAD warning\\n")
 Path("worker-boundary.json").write_text(json.dumps({
     "cwd": str(Path.cwd()),
     "openai": os.environ.get("OPENAI_API_KEY"),
@@ -214,6 +215,7 @@ def run_tests() -> TestReport:
 
     result = env.compile_path(run_dir)
     assert result["status"] == "success", result
+    assert "native CAD warning" in result["stderr"]
     child = json.loads(
         run_dir.joinpath("workspace", "worker-boundary.json").read_text(encoding="utf-8")
     )
@@ -646,11 +648,13 @@ def test_physics_export_reuses_only_the_current_post_test_mass(tmp_path, monkeyp
             f"""from articraft.sdk import BoxGeometry, MassProperties, RigidBodyAssembly, TestContext
 object_model = RigidBodyAssembly("weights")
 body = object_model.rigid_body("body", mass_properties=MassProperties(mass=1.0))
-body.add(BoxGeometry((0.2, 0.1, 0.05)), name="box")
+box = BoxGeometry((0.2, 0.1, 0.05))
+body.add(box, name="box")
 
 def run_tests():
     ctx = TestContext(object_model)
     ctx.fail_if_parts_have_no_mass()
+    box.translate(3, 0, 0)
     body.mass_properties = MassProperties(mass={mass})
     return ctx.report()
 """,
@@ -658,6 +662,7 @@ def run_tests():
         assert compile_run(run, physics_enabled=True)["status"] == "success"
         manifest = json.loads((run / "result/model.json").read_text())
         assert manifest["rigid_bodies"][0]["mass"]["kilograms"] == mass
+        assert manifest["rigid_bodies"][0]["mass"]["center_of_mass"] == pytest.approx([3, 0, 0])
 
     assert weights == [1.0, 2.0, 1.0, 4.0]
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+from copy import copy
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -100,6 +102,32 @@ def test_mesh_geometry_rotation_round_trip_and_obj_output() -> None:
     assert round_trip.bounds[0] == pytest.approx(source.bounds[0])
     assert round_trip.bounds[1] == pytest.approx(source.bounds[1])
     assert round_trip.to_obj().startswith("o mesh\nv ")
+
+
+def test_copied_mesh_keeps_its_edits_through_a_transform() -> None:
+    source = BoxGeometry((1, 1, 1))
+    mesh = copy(source)
+    mesh.vertices[0] = (2, 0, 0)
+    mesh.faces[0] = (0, 2, 1)
+
+    moved = mesh.translate(1, 0, 0).to_trimesh()
+    np.testing.assert_array_equal(moved.vertices[0], (3, 0, 0))
+    np.testing.assert_array_equal(moved.faces[0], (0, 2, 1))
+    assert source.bounds[1] == pytest.approx((0.5, 0.5, 0.5))
+
+
+def test_moved_vertices_stay_editable_and_mirroring_reverses_winding() -> None:
+    mesh = MeshGeometry([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
+    original = mesh.to_trimesh()
+    mesh.rotate_z(math.pi / 2).translate(2, 3, 4)
+    moved = mesh.to_trimesh()
+    np.testing.assert_allclose(moved.vertices, [(2, 3, 4), (2, 4, 4), (1, 3, 4)])
+    np.testing.assert_array_equal(moved.faces, original.faces)
+
+    mesh.vertices[1] = (4, 5, 6)
+    mirrored = mesh.scale(-1, 1, 1).to_trimesh()
+    np.testing.assert_array_equal(mirrored.vertices[1], (-4, 5, 6))
+    np.testing.assert_array_equal(mirrored.faces, [(0, 2, 1)])
 
 
 @pytest.mark.parametrize(
@@ -649,9 +677,34 @@ def test_cad_face_order_winding_and_coordinates_match_build123d() -> None:
     assert faces == winding
 
 
-def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
+def test_invalid_mesh_rows_cannot_silently_become_an_empty_mesh() -> None:
+    with pytest.raises(ValidationError, match="vertices"):
+        MeshGeometry(np.array([["a", "b", "c"]]))
+    with pytest.raises(ValidationError, match="faces"):
+        MeshGeometry(faces=[[0, 1, 2], [0, 1]])
+
+
+def test_dataclass_subclass_keeps_tracking_edits() -> None:
+    @dataclass
+    class NamedMesh(MeshGeometry):
+        name: str = "part"
+
+    mesh = NamedMesh()
+    mesh.vertices.extend([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+    mesh.faces.append((0, 1, 2))
+    assert mesh.to_trimesh().bounds[1, 2] == 0.0
+    mesh.vertices[1] = (1.0, 0.0, 2.0)
+    assert mesh.to_trimesh().bounds[1, 2] == 2.0
+
+
+@pytest.mark.parametrize("from_arrays", [False, True])
+def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays(from_arrays: bool) -> None:
     source = BoxGeometry((0.5, 0.6, 0.7)).to_trimesh()
-    geometry = MeshGeometry.from_trimesh(source)
+    geometry = (
+        MeshGeometry(source.vertices, source.faces)
+        if from_arrays
+        else MeshGeometry.from_trimesh(source)
+    )
     original = geometry.to_trimesh()
     source.vertices[:] += 2.0
     source.faces[0] = source.faces[1]
@@ -662,6 +715,8 @@ def test_imported_mesh_owns_its_rows_and_invalidates_cached_arrays() -> None:
     assert type(geometry.faces[0][0]) is int
     np.testing.assert_array_equal(geometry.vertices, original.vertices)
     np.testing.assert_array_equal(geometry.faces, original.faces)
+    np.testing.assert_array_equal(geometry.to_trimesh().vertices, original.vertices)
+    np.testing.assert_array_equal(geometry.to_trimesh().faces, original.faces)
     geometry.vertices[0] = (0.1, 0.2, 0.3)
     geometry.faces[0] = geometry.faces[2]
     updated = geometry.to_trimesh()

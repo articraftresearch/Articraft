@@ -176,6 +176,25 @@ def test_tiny_rotation_can_close_a_gap_far_from_the_pivot() -> None:
     assert kernel.collision_between("a", "b", {"turn": 9e-9}).collided
 
 
+def test_moving_a_part_preserves_its_rest_mesh_and_bounds() -> None:
+    model = RigidBodyAssembly("poses")
+    body = model.rigid_body("body")
+    add_box(body, "shape")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+    shifted = model.physics_state({body: JointFrame(xyz=(2.0, 0.0, 0.0))})
+
+    (rest,) = kernel._all_entries({})
+    (moved,) = kernel._all_entries(shifted)
+    (again,) = kernel._all_entries({})
+    assert again.world is rest.world
+    assert rest.world.bounds == ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
+    assert moved.world.bounds == ((1.5, -0.5, -0.5), (2.5, 0.5, 0.5))
+    assert rest.world.mesh.vertices[:, 0].max() == 0.5
+    assert moved.world.mesh.vertices[:, 0].max() == 2.5
+    assert rest.world.solid is again.world.solid
+    assert (rest.world.solid ^ moved.world.solid).is_empty()
+
+
 def test_complete_physics_state_is_authoritative_for_geometry_queries() -> None:
     model = RigidBodyAssembly("state")
     body = model.rigid_body("body")
@@ -254,14 +273,20 @@ def test_build123d_shape_bounds_refresh_after_location_mutation() -> None:
 def test_mesh_collision_cache_refreshes_after_geometry_mutation() -> None:
     model = RigidBodyAssembly("mutable_mesh")
     root = model.rigid_body("root")
+    shell = model.rigid_body("shell")
+    shell.add(SphereGeometry(2.0), name="sphere")
+    fixed(model, "mount", root, shell)
     geometry = BoxGeometry((1.0, 1.0, 1.0))
     root.add(geometry, name="body")
     context = TestContext(model)
 
     assert context.shape_world_bounds("root", "body")[0][0] == pytest.approx(-0.5)
-    geometry.translate(2.0, 0.0, 0.0)
+    assert context.expect_collision(root, shell)
+    # Outside the sphere, but the bounding boxes still intersect.
+    geometry.translate(2.0, 2.0, 0.0)
 
     assert context.shape_world_bounds("root", "body")[0][0] == pytest.approx(1.5)
+    assert context.expect_no_collision(root, shell)
 
 
 def test_exact_checks_target_named_shapes() -> None:
@@ -869,8 +894,10 @@ def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> Non
         kernel.part_world_bounds("base", {})
         assert not build.called
         groups = kernel.disconnected_geometry_islands(contact_tol=0.001)
-        assert distance.call_count < 15
-        assert build.call_count == 6
+        assert distance.call_count == 2
+        assert build.call_count == 4  # Only the detached pairs need nearest-gap diagnostics.
+        assert kernel.disconnected_geometry_islands(contact_tol=0.001) == groups
+        assert build.call_count == 4
         assert kernel.disconnected_geometry_islands(contact_tol=19.0) == []
         assert build.call_count == 6
     assert groups[0].disconnected == (
@@ -879,6 +906,52 @@ def test_islands_reuse_collision_trees_and_prune_only_unreachable_pairs() -> Non
         "b4 nearest=b5 distance=0",
         "b5 nearest=b4 distance=0",
     )
+
+
+def test_crossed_bars_connect_without_any_vertex_inside_the_other_bar() -> None:
+    model = RigidBodyAssembly("cross")
+    body = model.rigid_body("frame")
+    body.add(BoxGeometry((4.0, 0.2, 0.2)), name="rail")
+    body.add(BoxGeometry((0.2, 4.0, 0.4)), name="brace")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    assert kernel.disconnected_geometry_islands(contact_tol=0.0) == []
+
+
+def test_touching_caps_join_transitively_but_a_gap_keeps_its_nearest_surface() -> None:
+    model = RigidBodyAssembly("caps")
+    body = model.rigid_body("stack")
+    for name, z in (("base", 0.0), ("top", 4.0005), ("middle", 2.0)):
+        body.add(SphereGeometry(1.0).translate(0, 0, z), name=name)
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    assert kernel.disconnected_geometry_islands(contact_tol=0.0006) == []
+    (gap,) = kernel.disconnected_geometry_islands(contact_tol=0.0004)
+    assert gap.connected == 2
+    assert gap.disconnected == ("top nearest=middle distance=0.0005",)
+
+
+def test_nested_solid_connects_without_touching_the_outer_surface() -> None:
+    model = RigidBodyAssembly("nested")
+    body = model.rigid_body("core")
+    body.add(SphereGeometry(1.0), name="shell")
+    body.add(BoxGeometry((0.1, 0.1, 0.1)), name="centre")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    assert kernel.disconnected_geometry_islands(contact_tol=0.0) == []
+
+
+def test_equal_gaps_prefer_the_first_shape_even_when_its_box_is_farther() -> None:
+    model = RigidBodyAssembly("equal_gaps")
+    body = model.rigid_body("base")
+    body.add(BoxGeometry((1, 1, 1)).translate(6, 0, 0), name="axial")
+    body.add(BoxGeometry((1, 1, 1)).translate(4, 5, 0), name="diagonal")
+    body.add(BoxGeometry((1, 1, 1)), name="probe")
+    kernel = _collision.MeshCollisionKernel(model, mesh_tolerance=0.001)
+
+    (gap,) = kernel.disconnected_geometry_islands(contact_tol=0.0)
+    assert gap.connected == 1
+    assert gap.disconnected[-1] == "probe nearest=axial distance=5"
 
 
 def test_only_one_closed_island_keeps_its_collision_mesh() -> None:
@@ -911,11 +984,18 @@ def test_baseline_keeps_raw_mesh_defects_and_custom_tessellation() -> None:
     base.add(raw, name="unused")
     custom = Box(2, 2, 2)
     base.add(custom, name="custom")
+    mesh = BoxGeometry((1, 1, 1))
+    base.add(mesh, name="custom_mesh")
 
-    with patch.object(custom, "tessellate", wraps=custom.tessellate) as convert:
+    with (
+        patch.object(custom, "tessellate", wraps=custom.tessellate) as convert,
+        patch.object(mesh, "to_trimesh", wraps=mesh.to_trimesh),
+    ):
         ctx = TestContext(model)
         ctx.describe()
-        ctx._baseline_cad()
+        measured = ctx._baseline_meshes()
+        assert set(measured) == {("base", "unused")}
+        assert len(measured["base", "unused"].vertices) == 8
         assert not ctx.fail_if_mesh_unhealthy()
         assert convert.call_count == 2
     assert "unused_vertices" in ctx.report().failures[0].details

@@ -10,6 +10,24 @@ from articraft.sdk._bake import BakedTexture, pixel_batches
 from articraft.sdk.visual import _face_pixels, _raster_mesh, _RenderMesh
 
 
+def _render(
+    triangles: np.ndarray,
+    world: np.ndarray,
+    color: tuple[int, int, int],
+    image: np.ndarray,
+    depth: np.ndarray,
+    *,
+    texture: BakedTexture | None = None,
+    perspective: bool = False,
+) -> None:
+    vertices = world.reshape(-1, 3)
+    faces = np.arange(len(vertices)).reshape(-1, 3)
+    mesh = trimesh.Trimesh(vertices, faces, process=False)
+    item = _RenderMesh("body", "part", mesh, color, texture)
+    screen = triangles.reshape(-1, 3)
+    _raster_mesh(image, depth, screen, vertices, np.array([0.0, 0.0, 1.0]), item, perspective)
+
+
 @pytest.mark.parametrize("perspective", [False, True])
 @pytest.mark.parametrize("span", [8, 22])
 def test_small_faces_match_direct_raster_across_batches(perspective: bool, span: int) -> None:
@@ -17,18 +35,19 @@ def test_small_faces_match_direct_raster_across_batches(perspective: bool, span:
     count = 9000
     triangles = rng.uniform(-8, 72, (count, 3, 3))
     triangles[:, 1:, :2] = triangles[:, :1, :2] + rng.uniform(-span, span, (count, 2, 2))
+    # A large bounding box and a narrow strip of actual coverage.
+    triangles[1::6, :, :2] = [(-1, -1), (65, 65), (64.75, 65)]
     triangles[:, :, 2] = rng.uniform(0.5, 5, (count, 3))
     triangles[::20, 2] = triangles[::20, 1]
-    shades = rng.uniform(0.4, 1, count)
-    valid = rng.random(count) > 0.05
+    world = triangles.copy()
+    world[rng.random(count) < 0.05] = 0
     color = (231, 138, 17)
     texture = BakedTexture(np.array([[color]], dtype=np.uint8), np.zeros((count, 3, 2)))
 
     def render(paint: BakedTexture | None) -> tuple[np.ndarray, np.ndarray]:
-        item = _RenderMesh("body", "part", trimesh.Trimesh(), color, paint)
         image = np.zeros((64, 64, 3), dtype=np.uint8)
         depth = np.full((64, 64), np.inf)
-        _raster_mesh(image, depth, triangles, shades, valid, item, perspective)
+        _render(triangles, world, color, image, depth, texture=paint, perspective=perspective)
         return image, depth
 
     direct, direct_depth = render(texture)
@@ -42,17 +61,41 @@ def test_first_face_wins_depth_ties_including_previous_mesh_and_batch() -> None:
     count = 8200
     tri = np.tile([[0.5, 0.5, 2.0], [6.5, 0.5, 2.0], [0.5, 6.5, 2.0]], (count, 1, 1))
     tri[1:, :, 2] = 1
-    shades = np.ones(count)
-    shades[1] = 0.5
+    world = tri.copy()
+    world[1, 2] = (0.5, 0.5, 3.0)  # Only the first tied face gets ambient light alone.
     image = np.zeros((8, 8, 3), dtype=np.uint8)
     depth = np.full((8, 8), np.inf)
     depth[0, 0] = 1.0
-    item = _RenderMesh("body", "part", trimesh.Trimesh(), (100, 120, 140), None)
-    _raster_mesh(image, depth, tri, shades, np.ones(count, dtype=bool), item, False)
+    _render(tri, world, (100, 150, 200), image, depth)
     assert tuple(image[0, 0]) == (0, 0, 0)
-    assert tuple(image[0, 6]) == (50, 60, 70)
-    assert tuple(image[3, 3]) == (50, 60, 70)
+    assert tuple(image[0, 6]) == (42, 63, 84)
+    assert tuple(image[3, 3]) == (42, 63, 84)
     assert np.isinf(depth[5, 5])
+
+
+def test_texture_uses_original_face_after_skipping_empty_and_degenerate_faces() -> None:
+    triangles = np.zeros((8194, 3, 3))
+    triangles[-2:] = [[0.5, 0.5, 1], [3.5, 0.5, 1], [0.5, 3.5, 1]]
+    world = triangles.copy()
+    world[-2] = 0
+    uv = np.zeros((len(triangles), 3, 2))
+    uv[-1, :, 0] = 0.75
+    texture = BakedTexture(np.array([[[255, 0, 0], [0, 0, 255]]], dtype=np.uint8), uv)
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    depth = np.full((4, 4), np.inf)
+    _render(triangles, world, (0, 0, 0), image, depth, texture=texture)
+    assert tuple(image[0, 0]) == (0, 0, 255)
+    assert depth[0, 0] == 1
+
+
+@pytest.mark.parametrize("perspective, expected", [(False, 2.0), (True, 16.0 / 11.0)])
+def test_sloped_face_samples_depth_at_pixel_centres(perspective: bool, expected: float) -> None:
+    # At (1.5, 1.5) the weights are 1/2, 1/4 and 1/4.
+    triangles = np.array([[[0.5, 0.5, 1.0], [4.5, 0.5, 2.0], [0.5, 4.5, 4.0]]])
+    image = np.zeros((5, 5, 3), dtype=np.uint8)
+    depth = np.full((5, 5), np.inf)
+    _render(triangles, triangles, (90, 80, 70), image, depth, perspective=perspective)
+    assert depth[1, 1] == expected
 
 
 def test_pixels_across_large_and_empty_rectangles() -> None:
