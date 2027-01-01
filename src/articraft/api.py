@@ -162,7 +162,7 @@ def _resolved_settings(
         values["provider"] = provider
     if model is not None:
         values[f"{provider or base.provider}_model"] = model
-    if image_gen and values["provider"] == "openrouter":
+    if image_gen and values["provider"] in {"openrouter", "atlascloud"}:
         raise ValueError("--image-gen requires a provider that can inspect images")
     if image_gen and not (base.openai_api_key or "").strip():
         raise ValueError("--image-gen requires OPENAI_API_KEY")
@@ -181,6 +181,13 @@ def _resolved_settings(
 
 
 def _missing_provider_settings(settings: Settings) -> list[str]:
+    if settings.provider == "atlascloud":
+        missing = []
+        if not (settings.atlascloud_api_key or "").strip():
+            missing.append("ATLASCLOUD_API_KEY")
+        if not settings.atlascloud_model.strip():
+            missing.append("ARTICRAFT_ATLASCLOUD_MODEL or --model")
+        return missing
     if settings.provider == "openrouter":
         missing = []
         if not (settings.openrouter_api_key or "").strip():
