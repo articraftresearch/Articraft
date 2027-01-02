@@ -96,6 +96,31 @@ def test_decal_preview_matches_packaged_atlas_without_tint_or_back_print(tmp_pat
         np.testing.assert_array_equal(color, expected)
 
 
+def test_a_texture_is_painted_once_until_its_image_changes(tmp_path: Path) -> None:
+    painted = []
+
+    def front(points: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        painted.append(len(points))
+        return points[:, [0, 2]] + 0.5
+
+    model = RigidBodyAssembly("paint")
+    body = model.rigid_body("part")
+    body.add(BoxGeometry((1, 1, 1)), name="box", color=(0, 0, 0))
+    path = tmp_path / "ink.png"
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(path)
+    body.texture("box", path, uv=front)
+    view = ModelView(direction=FRONT, width=120, height=120, color_by="material")
+    render_view(model, view, tmp_path / "first.png")
+    once = len(painted)
+    render_view(model, view, tmp_path / "second.png")
+    export_assembly(model, tmp_path / "result")
+    assert len(painted) == once
+
+    Image.new("RGB", (2, 2), (0, 255, 0)).save(path)
+    pixels = np.asarray(Image.open(render_view(model, view, tmp_path / "third.png")))
+    assert pixels[60, 60, 1] > 120 and pixels[60, 60, 0] == 0
+
+
 def test_custom_tiling_and_multiple_layers(tmp_path: Path) -> None:
     model = RigidBodyAssembly("paint")
     body = model.rigid_body("part")

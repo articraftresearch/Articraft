@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
+from io import BytesIO
 
 import numpy as np
 import trimesh
@@ -100,6 +102,26 @@ def bake_texture(
     layers: tuple[TextureLayer, ...],
     color: tuple[float, ...],
 ) -> BakedTexture:
+    """Paint the layers once for each mesh, image and color: previews and export share it."""
+    points = np.asarray(mesh.vertices, dtype=np.float64).tobytes()
+    corners = np.asarray(mesh.faces, dtype=np.int64).tobytes()
+    images = tuple(layer.image.read_bytes() for layer in layers)
+    return _bake(points, corners, layers, images, tuple(color[:3]))
+
+
+@lru_cache(maxsize=16)
+def _bake(
+    vertices: bytes,
+    corners: bytes,
+    layers: tuple[TextureLayer, ...],
+    images: tuple[bytes, ...],
+    color: tuple[float, ...],
+) -> BakedTexture:
+    mesh = trimesh.Trimesh(
+        np.frombuffer(vertices).reshape(-1, 3),
+        np.frombuffer(corners, dtype=np.int64).reshape(-1, 3),
+        process=False,
+    )
     size = layers[0].resolution
     atlas = xatlas.Atlas()
     atlas.add_mesh(mesh.vertices, mesh.faces)
@@ -112,8 +134,8 @@ def bake_texture(
         raise ValidationError("texture atlas changed triangle order")
     uv = coords[indices]
     sources = []
-    for layer in layers:
-        with Image.open(layer.image) as image:
+    for data in images:
+        with Image.open(BytesIO(data)) as image:
             sources.append(np.asarray(image.convert("RGBA")))
     triangles = np.asarray(mesh.triangles)
     normals = np.asarray(mesh.face_normals)
@@ -122,7 +144,7 @@ def bake_texture(
     applied = [False] * len(layers)
     for y, x, faces, weights in _texels(uv, size):
         points = np.einsum("ni,nij->nj", weights, triangles[faces])
-        colors = np.broadcast_to(np.array(color[:3]) * 255, (len(points), 3)).copy()
+        colors = np.broadcast_to(np.array(color) * 255, (len(points), 3)).copy()
         for i, layer in enumerate(layers):
             applied[i] |= _paint(colors, sources[i], layer, points, normals[faces])
         pixels[y, x] = np.rint(colors).astype(np.uint8)
@@ -138,4 +160,6 @@ def bake_texture(
         distance_transform_edt(~covered, return_distances=False, return_indices=True)
     )
     pixels[~covered] = pixels[tuple(nearest[:, ~covered])]
+    pixels.setflags(write=False)
+    uv.setflags(write=False)
     return BakedTexture(pixels, uv)
